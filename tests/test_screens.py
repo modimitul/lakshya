@@ -441,7 +441,9 @@ def test_investment_entry_dropdown_and_sale_columns():
     assert len(saved2[saved2["side"] == "sell"]) == 1                   # no extra sale was booked
 
 
-def test_profit_method_setting_flows_to_dashboard():
+def test_profit_booked_per_trade_taken():
+    """No FIFO/LIFO choice any more: a sale pinned to a specific lot (lot_ref) is costed
+    against that exact lot; an unpinned sale falls back to the earliest lots."""
     import datetime as dt
     import pandas as pd
     from core import store
@@ -452,12 +454,16 @@ def test_profit_method_setting_flows_to_dashboard():
         "QTY": [10, 10], "Buy": [3000.0, 4000.0],
     })
     raw["Cost"] = raw["QTY"] * raw["Buy"]
-    entries = pd.concat([clean_portfolio(raw).entries,
-                         sale_from_form(dt.date(2025, 6, 1), "IT", "TCS", 10, 4500.0, 0.0).entries],
-                        ignore_index=True)
-    store.save_frame("owner", "portfolio", entries)
+    lots = clean_portfolio(raw).entries
 
-    # default is LIFO: the sale books into the Delivery pivot against the Jan-25 lot (profit 5,000)
+    # the method radio is gone from the Investment Book
+    at0 = app("screens/portfolio_input.py")
+    assert not any(r.label == "Profit booking method" for r in at0.get("radio"))
+
+    # sale pinned to the Jan-25 lot (the trade actually taken): profit = 45,000 - 40,000
+    sale_pinned = sale_from_form(dt.date(2025, 6, 1), "IT", "TCS", 10, 4500.0, 0.0,
+                                 lot_ref="2025-01|4000.0000").entries
+    store.save_frame("owner", "portfolio", pd.concat([lots, sale_pinned], ignore_index=True))
     at = app("screens/reports.py")
     assert not at.exception, [e.value for e in at.exception]
     def deliv_profit(at_):
@@ -466,13 +472,29 @@ def test_profit_method_setting_flows_to_dashboard():
         return str(f.value.loc[f.value["Stock"] == "TCS", "Sum of Profit/Loss (₹)"].iloc[0])
     assert "5,000" in deliv_profit(at)
 
-    # switch to FIFO in the Investment Book and the dashboard follows (cost 30,000 -> profit 15,000)
-    at2 = app("screens/portfolio_input.py")
-    by_label(at2.get("radio"), "Profit booking method").set_value("FIFO — earliest buys sold first").run()
-    assert not at2.exception, [e.value for e in at2.exception]
-    assert (store.load_json("owner", "meta", {}) or {}).get("sale_match_method") == "fifo"
-    at3 = app("screens/reports.py")
-    assert "15,000" in deliv_profit(at3)
+    # the same sale without a lot_ref books against the earliest lot: profit 15,000
+    sale_plain = sale_from_form(dt.date(2025, 6, 1), "IT", "TCS", 10, 4500.0, 0.0).entries
+    store.save_frame("owner", "portfolio", pd.concat([lots, sale_plain], ignore_index=True))
+    at2 = app("screens/reports.py")
+    assert "15,000" in deliv_profit(at2)
+
+    # booking a whole-lot sale from All entries pins it to that exact lot
+    store.save_frame("owner", "portfolio", lots)
+    at3 = app("screens/portfolio_input.py")
+    editor = next(e for e in at3.get("data_editor") if "sale_date" in e.value.columns)
+    disp = editor.value.reset_index(drop=True)
+    pos = int(disp.index[pd.to_datetime(disp["month"]).dt.year == 2025][0])   # the Jan-25 lot
+    at3.session_state[editor.key] = {"edited_rows": {str(pos): {"sale_date": "2025-06-01",
+                                                                "sale_price": 4500.0}},
+                                     "added_rows": [], "deleted_rows": []}
+    by_label(at3.button, "Save changes").click().run()
+    assert not at3.exception, [e.value for e in at3.exception]
+    port = store.load_frame("owner", "portfolio")
+    sells = port[port["side"].astype(str).str.lower() == "sell"]
+    assert len(sells) == 1 and str(sells["lot_ref"].iloc[0]) == "2025-01|4000.0000"
+    at4 = app("screens/reports.py")
+    assert "5,000" in deliv_profit(at4)    # costed against the Jan-25 lot, not the earliest
+
 
 
 def test_remove_recorded_sale_restores_holdings():

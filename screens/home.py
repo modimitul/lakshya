@@ -204,8 +204,7 @@ for i, u in enumerate(users_shown):
             if portfolio is None or portfolio.empty:
                 st.write("Long term: no holdings yet")
             else:
-                _m = str(state.get_meta(u["slug"]).get("sale_match_method", "lifo")).lower()
-                _rem, _ = match_sales(portfolio, method=_m)
+                _rem, _ = match_sales(portfolio)
                 _n_stk = int(_rem["stock"].nunique()) if not _rem.empty else 0
                 _c_rem = float(_rem["cost"].sum()) if not _rem.empty else 0.0
                 st.write(f"Long term: {_n_stk} stocks held, {inr(_c_rem, prefix='₹')}")
@@ -221,8 +220,7 @@ _my_portfolio = state.get_frame("portfolio", _me)
 if _my_portfolio is not None and not _my_portfolio.empty:
     st.write("")
     st.subheader(f"Investments — {state.user_name(_me)}")
-    _my_method = str(state.get_meta(_me).get("sale_match_method", "lifo")).lower()
-    _my_rem, _ = match_sales(_my_portfolio, method=_my_method)
+    _my_rem, _ = match_sales(_my_portfolio)
     if _my_rem.empty:
         st.info("Nothing is currently held: every purchase has been sold.")
     else:
@@ -300,8 +298,7 @@ if state.is_admin():
             entries = state.get_frame("portfolio", u["slug"])
             if entries is None or entries.empty:
                 continue
-            _m = str(state.get_meta(u["slug"]).get("sale_match_method", "lifo")).lower()
-            remaining, _ = match_sales(entries, method=_m)
+            remaining, _ = match_sales(entries)
             if remaining.empty:
                 continue
             classified = with_asset_class(remaining, state.get_meta(u["slug"]).get("asset_class_overrides", {}))

@@ -66,18 +66,10 @@ for _flash in st.session_state.pop("investbook_flash", []):
     st.success(_flash)
 entries = state.get_frame("portfolio")
 
-_method_saved = str(state.get_meta().get("sale_match_method", "lifo")).lower()
-_mcol, _ = st.columns([2, 2])
-_method_pick = _mcol.radio("Profit booking method",
-                           ["LIFO — latest buys sold first", "FIFO — earliest buys sold first"],
-                           horizontal=True, index=0 if _method_saved == "lifo" else 1,
-                           help="How a sale's cost basis is matched against your buy lots — everywhere: "
-                                "profit booked on the Dashboard, remaining holdings and open positions. "
-                                "Manage the sales themselves in Entries saved → All entries.")
-sale_method = "lifo" if _method_pick.startswith("LIFO") else "fifo"
-if sale_method != _method_saved:
-    state.put_meta({"sale_match_method": sale_method})
-    st.rerun()
+# No FIFO/LIFO choice: a sale booked on a lot in All entries is costed against that exact
+# lot (per the trade taken); sales without a specific lot use the earliest lots bought
+# before the sale month.
+sale_method = "fifo"
 
 mode = st.radio("How do you want to provide holdings?", ["Upload a file", "Add entries manually", "Record a sale"],
                 horizontal=True, label_visibility="collapsed")
@@ -147,9 +139,10 @@ elif mode == "Record a sale":
         if held.empty:
             st.info("Nothing is currently held (everything has been sold).")
         else:
-            st.caption(f"Sales are matched to purchases {sale_method.upper()} "
-                   f"({'latest' if sale_method == 'lifo' else 'oldest'} lots first — change the method above). "
-                   "Profit booked, ROI and CAGR appear on the Dashboard Reports → Investments tab.")
+            st.caption("A sale recorded here is matched to the earliest lots bought before the sale month. "
+                       "To book a sale against one exact lot (per the trade you took), fill its Sale date and "
+                       "Sale price in Entries saved → All entries instead. Profit booked lands under "
+                       "Yearly Trading Performance → Profit booked by stock → Delivery.")
             with st.form("record_sale", clear_on_submit=True, border=True):
                 a, b, c = st.columns(3)
                 today = dt.date.today()
@@ -475,7 +468,7 @@ if entries is not None and not entries.empty:
                                                                 help="Unsold lot: fill with Sale date to book the sale. "
                                                                      "Sold lot: the matched sale's price — edit to correct it."),
                     "sold": st.column_config.NumberColumn("Sold qty", format="%.0f",
-                                                          help=f"How much of this lot the {sale_method.upper()}-matched sales consumed (read-only)."),
+                                                          help="How much of this lot the recorded sales consumed (read-only)."),
                     "charges": st.column_config.NumberColumn("Charges", format="%.2f"),
                     "gift": st.column_config.NumberColumn("Gift", format="%.0f"),
                 },
@@ -557,7 +550,12 @@ if entries is not None and not entries.empty:
                                 continue
                             held_by_stock[s_stock] = avail - float(s_qty)
                             s_month = dt.date(sd.year, sd.month, 1)
-                            res = sale_from_form(s_month, str(row.get("sector") or ""), s_stock, float(s_qty), sp, 0.0)
+                            _lot_buy = pd.to_numeric(pd.Series([row.get("buy")]), errors="coerce").iloc[0]
+                            _lot_month = row.get("month")
+                            _lot_ref = (f"{pd.Timestamp(_lot_month):%Y-%m}|{float(_lot_buy):.4f}"
+                                        if pd.notna(_lot_month) and pd.notna(_lot_buy) else None)
+                            res = sale_from_form(s_month, str(row.get("sector") or ""), s_stock, float(s_qty), sp, 0.0,
+                                                 lot_ref=_lot_ref)
                             show_messages(res)
                             if res.ok:
                                 pieces.append(res.entries)
@@ -596,7 +594,7 @@ if entries is not None and not entries.empty:
         open_held = open_held[pd.to_numeric(open_held["qty"], errors="coerce").fillna(0) > 0]
     if not open_held.empty:
         with st.expander(f"Open positions for {owner} ({len(open_held):,} holdings)", expanded=False):
-            st.caption(f"Everything still held (purchases minus {sale_method.upper()}-matched sales), one row per stock, "
+            st.caption("Everything still held (purchases minus recorded sales), one row per stock, "
                        "sorted by stock; filter by stock or buy month below (the month view shows just that "
                        "month's lots). **Sector is editable** — a change applies to every entry of that stock. "
                        "To close or trim a position, fill **Sell qty** and **Sell price** (and charges if any) on its row and press "

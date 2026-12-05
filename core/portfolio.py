@@ -117,7 +117,7 @@ def clean_portfolio(raw: pd.DataFrame, sector_lookup: dict[str, str] | None = No
     n_sells = int((df["side"] == "sell").sum())
     if n_sells:
         result.notes.append(f"{n_sells} rows are sales (SIDE = SELL): matched against purchases on the dashboard "
-                            "(FIFO or LIFO, as set in the Investment Book).")
+                            "(the exact lot when the sale was booked on one, else the earliest lots).")
     df = df.drop(columns=["pct_investment"], errors="ignore")
 
     if df.empty and not result.errors:
@@ -143,11 +143,16 @@ def entry_from_form(month, sector: str, stock: str, qty: float, buy: float, gift
     return clean_portfolio(raw)
 
 
-def sale_from_form(month, sector: str, stock: str, qty: float, price: float, charges: float = 0.0) -> PortfolioResult:
-    """A sale row: 'buy' holds the sell price and 'cost' the gross sale value (qty × price)."""
+def sale_from_form(month, sector: str, stock: str, qty: float, price: float, charges: float = 0.0,
+                   lot_ref: str | None = None) -> PortfolioResult:
+    """A sale row: 'buy' holds the sell price and 'cost' the gross sale value (qty × price).
+    lot_ref ("YYYY-MM|unit buy price") pins the sale to the exact lot the trade was taken on."""
     raw = pd.DataFrame([{"MONTH": month, "SECTORS": sector, "STOCK": stock, "QTY": qty, "BUY": price,
                          "SIDE": "SELL", "CHARGES": charges}])
-    return clean_portfolio(raw)
+    result = clean_portfolio(raw)
+    if lot_ref and result.entries is not None and not result.entries.empty:
+        result.entries["lot_ref"] = lot_ref
+    return result
 
 
 # ------------------------------------------------------------------ FIFO --
@@ -200,6 +205,20 @@ def match_sales(entries: pd.DataFrame, with_lineage: bool = False,
             lots = lots[(lots["month"].isna()) | (lots["month"] <= sale["month"])]
         if str(method).lower() == "lifo":
             lots = lots.sort_values("month", ascending=False, na_position="last", kind="stable")
+        # A sale booked against a specific lot (lot_ref = "YYYY-MM|unit buy price") consumes
+        # that exact lot first — the profit is per the trade actually taken; anything left
+        # over falls back to the date-ordered lots.
+        ref = str(sale.get("lot_ref") or "") if "lot_ref" in sells.columns else ""
+        if ref and "|" in ref and not lots.empty:
+            try:
+                ref_month, ref_buy = ref.split("|", 1)
+                ref_buy = float(ref_buy)
+                is_ref = ((lots["month"].dt.strftime("%Y-%m") == ref_month)
+                          & (pd.to_numeric(lots["unit_cost"], errors="coerce").sub(ref_buy).abs() < 0.01))
+                if is_ref.any():
+                    lots = pd.concat([lots[is_ref.fillna(False)], lots[~is_ref.fillna(False)]])
+            except (ValueError, AttributeError):
+                pass
         for idx, lot in lots.iterrows():
             if qty_to_match <= 0:
                 break

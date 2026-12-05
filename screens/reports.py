@@ -64,14 +64,14 @@ CATEGORY_ORDER = ["Equity", "Futures & Options", "ETF", "Debt", "Liquid Fund", "
 
 
 def invest_sales_for_owner():
-    """The current owner's Investment Book sales, matched with their LIFO/FIFO setting."""
+    """The current owner's Investment Book sales — each costed against the exact lot it was
+    booked on (per the trade taken); sales without a specific lot use the earliest lots."""
     entries_ = state.get_frame("portfolio")
     meta_ = state.get_meta()
-    method_ = str(meta_.get("sale_match_method", "lifo")).lower()
     if entries_ is None or entries_.empty:
-        return pd.DataFrame(), method_
-    _, inv_sales_ = match_sales(with_asset_class(entries_, meta_.get("asset_class_overrides", {})), method=method_)
-    return inv_sales_, method_
+        return pd.DataFrame(), "fifo"
+    _, inv_sales_ = match_sales(with_asset_class(entries_, meta_.get("asset_class_overrides", {})))
+    return inv_sales_, "fifo"
 
 
 # =================================================================== TRADING ==
@@ -107,7 +107,6 @@ with trading_tab:
     # Every sale recorded in the Investment Book books here as a settled Equity Delivery row,
     # so it flows into the yearly table, KPIs, monthly figures and the Delivery pivot.
     inv_sales_all, inv_method = invest_sales_for_owner()
-    inv_method_label = inv_method.upper()
     if inv_sales_all is not None and not inv_sales_all.empty:
         _profit = pd.to_numeric(inv_sales_all["profit"], errors="coerce").fillna(0.0)
         _qty_s = pd.to_numeric(inv_sales_all["qty"], errors="coerce")
@@ -159,8 +158,8 @@ with trading_tab:
                 st.caption(f"{n_open} open position(s) are excluded from every figure here — including the trade log and "
                            "the Excel download — until squared off (Trading Book → Open positions).")
             if not _synth.empty:
-                st.caption(f"{len(_synth):,} Investment Book sale(s) are booked here as Equity Delivery rows "
-                           f"({inv_method_label}-matched cost basis) — they count in every figure below.")
+                st.caption(f"{len(_synth):,} Investment Book sale(s) are booked here as Equity Delivery rows, "
+                           "each costed against the lot its trade was taken on — they count in every figure below.")
             capital = state.get_frame("capital")
             excluded = state.get_frame("excluded")
             meta = state.get_meta()
@@ -427,7 +426,7 @@ with trading_tab:
             with st.expander("Profit booked by stock", expanded=False):
                 st.caption("Settled trades in the selected year(s), summed per stock — like the Excel pivots. "
                            "Intraday sums **Gross Profit**; Delivery sums **Profit/Loss** and includes the "
-                           f"Investment Book sales booked above ({inv_method_label}-matched). "
+                           "Investment Book sales booked above (costed per the trade taken). "
                            "Each tab has its own stock/month filter.")
 
                 def _stock_pivot(sub: pd.DataFrame, value_col: str, value_label: str, key: str) -> None:
@@ -687,9 +686,7 @@ with invest_tab:
     else:
         overrides = state.get_meta().get("asset_class_overrides", {})
         classified_all = with_asset_class(entries, overrides)
-        inv_method = str(state.get_meta().get("sale_match_method", "lifo")).lower()
-        inv_method_label = inv_method.upper()
-        remaining_all, sales_all = match_sales(classified_all, method=inv_method)
+        remaining_all, sales_all = match_sales(classified_all)
         classified = remaining_all            # holdings views use what is still held
 
         years = sorted(int(y) for y in classified_all["month"].dt.year.dropna().unique())

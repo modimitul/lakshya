@@ -178,6 +178,14 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.12
+- **FIFO/LIFO removed — profit is booked per the trade taken.** The Profit booking method radio is
+  gone from the Investment Book. A sale booked on a lot in **Entries saved → All entries** is now
+  pinned to that exact lot, and its profit everywhere (Dashboard Delivery pivot, yearly/monthly
+  figures, holdings) is computed against that lot's cost. Sales recorded without a specific lot
+  (uploads, Record a sale, Open positions bulk-sell) are matched to the earliest lots bought before
+  the sale month. Existing sales keep working; book future sales from All entries to pin the lot.
+
 ## What's new in v3.11
 - Yearly Trading Performance: a **Category** dropdown between Year and Year basis — Equity,
   Futures & Options, ETF, Debt, Liquid Fund, Mutual Fund — that re-builds the whole tab (yearly
