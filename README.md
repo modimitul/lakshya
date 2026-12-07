@@ -178,6 +178,13 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.13
+- Investment Book → All entries: the **Sold qty column is editable**. On a sold lot, change it to
+  correct the sale's quantity, or set it to **0 to un-book the sale** (the lot is fully held again and
+  the profit leaves the Dashboard). On an unsold lot, fill Sold qty together with Sale date/price to
+  book a **partial sale** of that exact lot (leave it blank to sell the whole lot). Sold qty can never
+  exceed the lot's quantity.
+
 ## What's new in v3.12
 - **FIFO/LIFO removed — profit is booked per the trade taken.** The Profit booking method radio is
   gone from the Investment Book. A sale booked on a lot in **Entries saved → All entries** is now

@@ -382,7 +382,9 @@ if entries is not None and not entries.empty:
                        "press **Save changes** when done. Value is recalculated as Qty × Price "
                        "and months snap to their first day. **Sale date / Sale price**: fill both on an unsold lot "
                        "to book a sale of the whole lot — the lot then moves out of this list into Profit booked "
-                       "on the Dashboard. A partly-sold lot stays here; partial sales go through Record a sale.")
+                       "on the Dashboard. **Sold qty is editable too**: set it with Sale date/price to book a "
+                       "partial sale, change it on a sold lot to correct the sale's quantity, or set it to 0 "
+                       "to un-book the sale. A partly-sold lot stays here.")
 
             buys_mask_all = (entries["side"].astype(str).str.lower() != "sell"
                              if "side" in entries.columns else pd.Series(True, index=entries.index))
@@ -452,7 +454,6 @@ if entries is not None and not entries.empty:
             sector_options = sorted(set(COMMON_SECTORS) | set(entries["sector"].dropna().astype(str))) if "sector" in entries.columns else COMMON_SECTORS
             edited = st.data_editor(
                 grid, hide_index=True, width="stretch", height=min(len(grid) + 1, 14) * 35 + 3,
-                disabled=["sold"],
                 key=f"portfolio_list_{state.version('portfolio_version')}_{abs(hash(tuple(order))) % 100000}",
                 column_config={
                     "Remove": st.column_config.CheckboxColumn(help="Tick rows to remove (removes the purchase lot)"),
@@ -467,8 +468,10 @@ if entries is not None and not entries.empty:
                     "sale_price": st.column_config.NumberColumn("Sale price", min_value=0.0, format="%.2f",
                                                                 help="Unsold lot: fill with Sale date to book the sale. "
                                                                      "Sold lot: the matched sale's price — edit to correct it."),
-                    "sold": st.column_config.NumberColumn("Sold qty", format="%.0f",
-                                                          help="How much of this lot the recorded sales consumed (read-only)."),
+                    "sold": st.column_config.NumberColumn("Sold qty", min_value=0.0, format="%.0f",
+                                                          help="Editable. Sold lot: change it to correct the sale's quantity, "
+                                                               "or set 0 to un-book the sale. Unsold lot: fill it with Sale "
+                                                               "date/price to book a partial sale (leave it to sell the whole lot)."),
                     "charges": st.column_config.NumberColumn("Charges", format="%.2f"),
                     "gift": st.column_config.NumberColumn("Gift", format="%.0f"),
                 },
@@ -484,31 +487,51 @@ if entries is not None and not entries.empty:
             if r0.button("Save changes", type="primary", key="portfolio_save_edits"):
                 updated, changed = apply_grid_edits(entries, order, edited, editable_cols)
                 changed = list(changed)
-                sale_requests, sale_errors = [], []
+                sale_requests, sale_errors, unbooked_idx = [], [], []
                 for pos, idx in enumerate(order):
                     e_sd = edited.iloc[pos]["sale_date"]
                     e_sp = pd.to_numeric(pd.Series([edited.iloc[pos]["sale_price"]]), errors="coerce").iloc[0]
+                    e_sold = pd.to_numeric(pd.Series([edited.iloc[pos]["sold"]]), errors="coerce").iloc[0]
                     sd_changed = cell_changed(grid.iloc[pos]["sale_date"], edited.iloc[pos]["sale_date"])
                     sp_changed = cell_changed(grid.iloc[pos]["sale_price"], edited.iloc[pos]["sale_price"])
-                    if not (sd_changed or sp_changed):
+                    sold_changed = cell_changed(grid.iloc[pos]["sold"], edited.iloc[pos]["sold"])
+                    if not (sd_changed or sp_changed or sold_changed):
                         continue
                     stock_name = str(entries.at[idx, "stock"]) if "stock" in entries.columns else "?"
+                    lot_qty = pd.to_numeric(pd.Series([entries.at[idx, "qty"]]), errors="coerce").iloc[0]
+                    if sold_changed and pd.notna(e_sold) and pd.notna(lot_qty) and float(e_sold) > float(lot_qty) + 1e-9:
+                        sale_errors.append(f"{stock_name}: Sold qty ({float(e_sold):g}) cannot exceed the lot's "
+                                           f"Qty ({float(lot_qty):g}).")
+                        continue
                     hits = lot_sales.get(idx, [])
                     if not hits:
                         if pd.notna(e_sd) and pd.notna(e_sp) and float(e_sp) > 0:
-                            sale_requests.append((idx, pd.Timestamp(e_sd), float(e_sp)))
+                            # whole lot unless an edited Sold qty asks for a partial sale
+                            _book_qty = (float(e_sold) if sold_changed and pd.notna(e_sold) and float(e_sold) > 0
+                                         else None)
+                            sale_requests.append((idx, pd.Timestamp(e_sd), float(e_sp), _book_qty))
+                        elif sold_changed and pd.notna(e_sold) and float(e_sold) > 0:
+                            sale_errors.append(f"{stock_name}: also fill **Sale date** and **Sale price** to book "
+                                               f"the sale of {float(e_sold):g}.")
                         else:
                             sale_errors.append(f"{stock_name}: fill **both** Sale date and Sale price to book the sale.")
                     elif len(hits) == 1 and sale_lot_count.get(hits[0]["sell_index"], 0) == 1:
                         sell_idx = hits[0]["sell_index"]
-                        if sd_changed and pd.notna(e_sd):
-                            updated.at[sell_idx, "month"] = pd.Timestamp(e_sd)
-                            if sell_idx not in changed:
-                                changed.append(sell_idx)
-                        if sp_changed and pd.notna(e_sp):
-                            updated.at[sell_idx, "buy"] = float(e_sp)
-                            if sell_idx not in changed:
-                                changed.append(sell_idx)
+                        if sold_changed and pd.notna(e_sold) and float(e_sold) <= 0:
+                            unbooked_idx.append(sell_idx)      # Sold qty 0: un-book the sale entirely
+                        else:
+                            if sold_changed and pd.notna(e_sold) and float(e_sold) > 0:
+                                updated.at[sell_idx, "qty"] = float(e_sold)
+                                if sell_idx not in changed:
+                                    changed.append(sell_idx)
+                            if sd_changed and pd.notna(e_sd):
+                                updated.at[sell_idx, "month"] = pd.Timestamp(e_sd)
+                                if sell_idx not in changed:
+                                    changed.append(sell_idx)
+                            if sp_changed and pd.notna(e_sp):
+                                updated.at[sell_idx, "buy"] = float(e_sp)
+                                if sell_idx not in changed:
+                                    changed.append(sell_idx)
                     else:
                         sale_errors.append(f"{stock_name}: this lot's sale spans several rows or lots, so it cannot be "
                                            "edited here — correct it in Record a sale → Sales recorded.")
@@ -516,10 +539,12 @@ if entries is not None and not entries.empty:
                     for e_ in sale_errors:
                         st.error(e_)
                     st.warning("Nothing was saved — fix (or clear) the sale cells above and press Save changes again.")
-                elif not changed and not sale_requests:
+                elif not changed and not sale_requests and not unbooked_idx:
                     st.info("No cells were changed.")
                 else:
                     for idx in changed:
+                        if idx in unbooked_idx:
+                            continue
                         if pd.notna(updated.at[idx, "month"]):
                             updated.at[idx, "month"] = pd.Timestamp(updated.at[idx, "month"]).to_period("M").to_timestamp()
                         qty_v = pd.to_numeric(pd.Series([updated.at[idx, "qty"]]), errors="coerce").iloc[0] if "qty" in updated.columns else None
@@ -531,18 +556,23 @@ if entries is not None and not entries.empty:
                         if "stock" in updated.columns and pd.notna(updated.at[idx, "stock"]):
                             updated.at[idx, "stock"] = str(updated.at[idx, "stock"]).strip().upper()
                     booked, problems = [], []
+                    if unbooked_idx:
+                        # drop the un-booked sell rows BEFORE any concat renumbers the frame
+                        updated = updated.drop(index=[i for i in unbooked_idx if i in updated.index])
                     if sale_requests:
                         held_now, _ = match_sales(updated, method=sale_method)
                         held_by_stock = (held_now.groupby("stock")["qty"].sum().to_dict()
                                          if not held_now.empty else {})
                         pieces = []
-                        for idx, sd, sp in sale_requests:
+                        for idx, sd, sp, book_qty in sale_requests:
                             row = updated.loc[idx]
                             s_stock = str(row.get("stock") or "").strip().upper()
                             s_qty = pd.to_numeric(pd.Series([row.get("qty")]), errors="coerce").iloc[0]
                             if pd.isna(s_qty) or s_qty <= 0:
                                 problems.append(f"{s_stock}: the lot has no Qty, so its sale cannot be booked.")
                                 continue
+                            if book_qty is not None:
+                                s_qty = min(float(book_qty), float(s_qty))   # partial sale of this lot
                             avail = float(held_by_stock.get(s_stock, 0.0))
                             if float(s_qty) > avail + 1e-9:
                                 problems.append(f"{s_stock}: only {avail:g} held across all lots; this lot's {float(s_qty):g} "
@@ -567,11 +597,14 @@ if entries is not None and not entries.empty:
                             st.stop()
                         if pieces:
                             updated = pd.concat([updated] + pieces, ignore_index=True)
+                    updated = updated.reset_index(drop=True)
                     save_portfolio(updated, state.get_meta().get("portfolio_source", "manual entry"))
                     st.session_state["investbook_flash"] = (
                         ([f"Saved edits to {len(changed)} row(s)."] if changed else [])
                         + ([f"Booked {len(booked)} sale(s): {', '.join(booked)} — the sale shows on its lot's row and "
-                            "profit booked is on the Dashboard."] if booked else []))
+                            "profit booked is on the Dashboard."] if booked else [])
+                        + ([f"Un-booked {len(unbooked_idx)} sale(s) (Sold qty set to 0) — the lot is fully held "
+                            "again and the profit is off the Dashboard."] if unbooked_idx else []))
                     st.rerun()
             if r1.button("Remove selected", key="portfolio_remove"):
                 remove_mask = edited["Remove"].fillna(False).astype(bool).to_numpy()

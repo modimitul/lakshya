@@ -1335,3 +1335,71 @@ def test_v311_category_dropdown_monthly_trades_and_greeks_page():
     body = " ".join(str(m.value) for m in at2.markdown)
     for word in ("Delta", "Theta", "Vega", "Gamma", "IV Rank", "Ideal conditions"):
         assert word in body or any(word in str(h.value) for h in at2.header), word
+
+
+def test_v313_sold_qty_editable():
+    """All entries: Sold qty is editable — correct a sale's quantity, book a partial sale,
+    or set 0 to un-book the sale."""
+    import datetime as dt
+    import pandas as pd
+    from core import store
+    from core.portfolio import clean_portfolio, match_sales, sale_from_form
+
+    raw = pd.DataFrame({"MONTH": ["Feb-26", "May-26"], "SECTORS": ["OIL & GAS", "OIL & GAS"],
+                        "STOCK": ["RELIANCE", "RELIANCE"], "QTY": [30, 30], "BUY": [1352.88, 1381.12]})
+    lots = clean_portfolio(raw).entries
+    sale = sale_from_form(dt.date(2026, 11, 1), "OIL & GAS", "RELIANCE", 20, 1367.06, 0.0,
+                          lot_ref="2026-02|1352.8800").entries
+    store.save_frame("owner", "portfolio", pd.concat([lots, sale], ignore_index=True))
+
+    def editor_of(at_):
+        return next(e for e in at_.get("data_editor") if "sold" in e.value.columns)
+
+    # 1. correct the sale's quantity 20 -> 25
+    at = app("screens/portfolio_input.py")
+    ed = editor_of(at)
+    disp = ed.value.reset_index(drop=True)
+    pos = int(disp.index[disp["sold"] > 0][0])
+    at.session_state[ed.key] = {"edited_rows": {str(pos): {"sold": 25}}, "added_rows": [], "deleted_rows": []}
+    by_label(at.button, "Save changes").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    port = store.load_frame("owner", "portfolio")
+    sells = port[port["side"].astype(str).str.lower() == "sell"]
+    assert float(sells["qty"].iloc[0]) == 25.0
+
+    # 2. Sold qty cannot exceed the lot's Qty
+    at2 = app("screens/portfolio_input.py")
+    ed2 = editor_of(at2)
+    disp2 = ed2.value.reset_index(drop=True)
+    pos2 = int(disp2.index[disp2["sold"] > 0][0])
+    at2.session_state[ed2.key] = {"edited_rows": {str(pos2): {"sold": 40}}, "added_rows": [], "deleted_rows": []}
+    by_label(at2.button, "Save changes").click().run()
+    assert any("cannot exceed" in str(e.value) for e in at2.error)
+
+    # 3. set Sold qty to 0 -> the sale is un-booked
+    at3 = app("screens/portfolio_input.py")
+    ed3 = editor_of(at3)
+    disp3 = ed3.value.reset_index(drop=True)
+    pos3 = int(disp3.index[disp3["sold"] > 0][0])
+    at3.session_state[ed3.key] = {"edited_rows": {str(pos3): {"sold": 0}}, "added_rows": [], "deleted_rows": []}
+    by_label(at3.button, "Save changes").click().run()
+    assert not at3.exception, [e.value for e in at3.exception]
+    port = store.load_frame("owner", "portfolio")
+    assert (port["side"].astype(str).str.lower() == "sell").sum() == 0
+
+    # 4. partial sale of an unsold lot: Sold qty 10 + date + price, pinned to that lot
+    at4 = app("screens/portfolio_input.py")
+    ed4 = editor_of(at4)
+    disp4 = ed4.value.reset_index(drop=True)
+    pos4 = int(disp4.index[pd.to_datetime(disp4["month"]).dt.month == 5][0])   # the May-26 lot
+    at4.session_state[ed4.key] = {"edited_rows": {str(pos4): {"sold": 10, "sale_date": "2026-11-01",
+                                                              "sale_price": 1400.0}},
+                                  "added_rows": [], "deleted_rows": []}
+    by_label(at4.button, "Save changes").click().run()
+    assert not at4.exception, [e.value for e in at4.exception]
+    port = store.load_frame("owner", "portfolio")
+    sells = port[port["side"].astype(str).str.lower() == "sell"]
+    assert len(sells) == 1 and float(sells["qty"].iloc[0]) == 10.0
+    assert str(sells["lot_ref"].iloc[0]) == "2026-05|1381.1200"
+    _, matched = match_sales(port)
+    assert abs(float(matched["cost"].iloc[0]) - 10 * 1381.12) < 0.01   # costed against the May lot
