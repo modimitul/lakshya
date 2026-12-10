@@ -12,7 +12,7 @@ import os
 import streamlit as st
 
 from core import ADMIN_SLUG, APP_NAME, APP_TAGLINE, APP_VERSION, state, store
-from core.crypto import hash_password, verify_password
+from core.crypto import SESSION_HOURS, hash_password, make_session_token, verify_password, verify_session_token
 
 st.set_page_config(page_title=APP_NAME, page_icon="🎯", layout="wide")
 
@@ -21,6 +21,14 @@ REQUIRED_PASSWORD = os.environ.get("APP_PASSWORD", "")
 
 def login_gate() -> None:
     if not REQUIRED_PASSWORD or st.session_state.get("authed"):
+        return
+    # 10-hour persistent login: after a successful login the page URL carries a
+    # signed token, so a reload, a dropped connection or a sleeping laptop does
+    # not log the user out until the token expires (see core/crypto.py).
+    token_slug = verify_session_token(st.query_params.get("auth"))
+    if token_slug and any(u["slug"] == token_slug for u in state.refresh_users()):
+        st.session_state["authed"] = True
+        st.session_state["signed_in_as"] = token_slug
         return
     st.title(APP_NAME)
     st.caption(APP_TAGLINE)
@@ -51,6 +59,10 @@ def login_gate() -> None:
         st.session_state["authed"] = True
         st.session_state["signed_in_as"] = slug
         st.session_state.pop("user", None)
+        try:
+            st.query_params["auth"] = make_session_token(slug)  # stay signed in for SESSION_HOURS
+        except Exception:
+            pass  # old Streamlit without query params: login still works, just not across reloads
         st.rerun()
 
     if submitted:
@@ -149,6 +161,11 @@ with st.sidebar:
     if signed_in and st.button("Logout", width="stretch"):
         for key in ("authed", "signed_in_as"):
             st.session_state.pop(key, None)
+        try:
+            if "auth" in st.query_params:
+                del st.query_params["auth"]  # forget the 10-hour login token
+        except Exception:
+            pass
         st.rerun()
     st.caption(f"{APP_NAME} v{APP_VERSION}")
 
@@ -157,6 +174,7 @@ guide = st.Page("screens/strategy_guide.py", title="Strategy Guide", icon=":mate
 greeks = st.Page("screens/greeks.py", title="Options Greeks", icon=":material/functions:")
 trading = st.Page("screens/trading_input.py", title="Trading Book", icon=":material/upload_file:")
 portfolio = st.Page("screens/portfolio_input.py", title="Investment Book", icon=":material/account_balance:")
+cash = st.Page("screens/cash.py", title="Cash Management", icon=":material/payments:")
 benchmarks = st.Page("screens/benchmarks.py", title="Benchmarks", icon=":material/show_chart:")
 reports = st.Page("screens/reports.py", title="Dashboard Reports", icon=":material/bar_chart:")
 stocks_page = st.Page("screens/stocks.py", title="Stocks Management", icon=":material/format_list_bulleted:")
@@ -165,7 +183,7 @@ users_page = st.Page("screens/users_admin.py", title="User management", icon=":m
 # Sections draw a labelled divider in the sidebar: Overview | Books | Reports | Settings.
 st.navigation({
     "Overview": [home, benchmarks, greeks, guide],
-    "Books": [trading, portfolio],
+    "Books": [trading, portfolio, cash],
     "Reports": [reports],
     "Settings": [stocks_page, users_page],
 }).run()

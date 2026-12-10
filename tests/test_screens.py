@@ -1117,7 +1117,7 @@ def test_v35_tabs_split_and_home_qty_column():
 
     at = app("screens/reports.py")
     tab_labels = [t.label for t in at.tabs]
-    assert tab_labels == ["Yearly Trading Performance", "Trading Monthly performance", "Investments"]
+    assert tab_labels == ["Yearly Trading Performance", "Trading Monthly performance", "Investments", "Cash withdrawals"]
 
     raw = pd.DataFrame({
         "MONTH": ["Jul-23", "Aug-23"], "SECTORS": ["IT", "ETF"],
@@ -1403,3 +1403,130 @@ def test_v313_sold_qty_editable():
     assert str(sells["lot_ref"].iloc[0]) == "2026-05|1381.1200"
     _, matched = match_sales(port)
     assert abs(float(matched["cost"].iloc[0]) - 10 * 1381.12) < 0.01   # costed against the May lot
+
+
+# ---------------------------------------------------------------------- v3.14
+def test_v314_cash_management_page():
+    from core import store
+
+    at = app("screens/cash.py")
+    assert any("Cash Management" in t.value for t in at.title)
+    # two editable grids with templates
+    assert any(b.key == "cash_flows_save" for b in at.button)
+    assert any(b.key == "cash_monthly_save" for b in at.button)
+
+    # add rows (deposits + a withdrawal) and save the first dataset
+    at.session_state["cash_flows_editor_0"] = {
+        "edited_rows": {}, "deleted_rows": [],
+        "added_rows": [
+            {"deposit_label": "01-Apr", "deposit_amount": 640000.0},
+            {"deposit_label": "AUG_2023", "deposit_amount": 250000.0,
+             "withdraw_label": "MAY_2023", "withdraw_amount": 50000.0},
+        ],
+    }
+    next(b for b in at.button if b.key == "cash_flows_save").click()
+    at.run()
+    assert not at.exception
+    saved = store.load_frame("owner", "cash_flows")
+    assert saved is not None and len(saved) == 2
+    assert list(saved["deposit_label"]) == ["01-Apr", "AUG_2023"]   # labels kept verbatim
+    total_md = [m.value for m in at.markdown if "Deposits" in m.value and "**Total**" in m.value]
+    assert total_md and "8,90,000" in total_md[0] and "50,000" in total_md[0]
+
+    # monthly dataset: add, save, then delete a row — whole-row add/modify/delete
+    at.session_state["cash_monthly_editor_0"] = {
+        "edited_rows": {}, "deleted_rows": [],
+        "added_rows": [
+            {"month_label": "01-Dec-18", "capital": 165000.0, "net_profit": 6550.0,
+             "withdraw_label": "31-Dec-18", "withdrawals": 6500.0},
+            {"month_label": "01-Jan-19", "capital": 165000.0, "net_profit": -2340.0},
+        ],
+    }
+    next(b for b in at.button if b.key == "cash_monthly_save").click()
+    at.run()
+    saved_m = store.load_frame("owner", "cash_monthly")
+    assert saved_m is not None and len(saved_m) == 2
+    at.session_state["cash_monthly_editor_2"] = {"edited_rows": {}, "added_rows": [], "deleted_rows": [1]}
+    next(b for b in at.button if b.key == "cash_monthly_save").click()
+    at.run()
+    saved_m = store.load_frame("owner", "cash_monthly")
+    assert len(saved_m) == 1 and saved_m["month_label"].iloc[0] == "01-Dec-18"
+
+
+def test_v314_cash_withdrawals_dashboard_tab():
+    import pandas as pd
+
+    from core import store
+
+    store.save_frame("owner", "cash_monthly", pd.DataFrame({
+        "month_label": ["01-Dec-18", "01-Jan-19"],
+        "capital": [165000.0, 165000.0],
+        "net_profit": [6550.0, -2340.0],
+        "withdraw_label": ["31-Dec-18", ""],
+        "withdrawals": [6500.0, None],
+    }))
+    at = app("screens/reports.py")
+    md = " | ".join(m.value for m in at.markdown)
+    assert "Total net profit booked" in md and "4,210" in md
+    assert "Total cash withdrawn" in md and "6,500" in md
+    assert "Profit still in the account" in md
+    # the table renders with a pinned Total strip (plain_table splits it out)
+    frames = [f.value for f in at.dataframe]
+    assert any("Net Profit" in f.columns and len(f) == 2 for f in frames)      # body
+    assert any(len(f) == 1 and str(f.iloc[0, 0]) == "Total" for f in frames)   # pinned Total
+
+
+def test_v314_open_positions_avg_cost_total():
+    import pandas as pd
+
+    from core import store
+    from core.portfolio import clean_portfolio
+
+    raw = pd.DataFrame({
+        "Month": ["2025-01-01", "2025-02-01"],
+        "Sector": ["Energy", "Energy"],
+        "Stock": ["RELIANCE", "RELIANCE"],
+        "QTY": [10, 10],
+        "Buy Price": [1000.0, 1200.0],
+    })
+    store.save_frame("owner", "portfolio", clean_portfolio(raw).entries)
+    at = app("screens/portfolio_input.py")
+    gt = [m.value for m in at.markdown if "Cost held" in m.value and "Avg cost" in m.value]
+    assert gt, "open positions Grand Total line should carry Avg cost"
+    # 20 shares costing 22,000 -> average 1,100.00
+    assert "22,000" in gt[0] and "1,100.00" in gt[0]
+
+
+def test_v314_monthly_trades_filters_and_total():
+    import pandas as pd
+
+    from core import store
+    from core.parse import clean
+
+    raw = pd.DataFrame({
+        "Month": ["2025-01-01", "2025-01-01", "2025-02-01"],
+        "Stock": ["INFY", "TCS", "INFY"],
+        "Type": ["Equity Intraday"] * 3,
+        "QTY": [10, 10, 10],
+        "Buy Price": [100.0, 200.0, 110.0],
+        "Buy Date": ["2025-01-05", "2025-01-06", "2025-02-05"],
+        "Sell Price": [110.0, 210.0, 115.0],
+        "Sale Date": ["2025-01-05", "2025-01-06", "2025-02-05"],
+        "Brokerage": [0.0, 0.0, 0.0],
+        "Gross Profit": [100.0, 100.0, 50.0],
+    })
+    store.save_frame("owner", "trades", clean(raw).trades)
+    at = app("screens/reports.py")
+    by_label(at.toggle, "Show the monthly trades").set_value(True)
+    at.run()
+    assert not at.exception
+    # the stock/month filter is there; narrow it to INFY and the Total recalculates
+    sb = next(s for s in at.selectbox if s.key == "rep_monthly_trades_filter_stock")
+    sb.select("INFY")
+    at.run()
+    assert not at.exception
+    frames = [f.value for f in at.dataframe]
+    body = next(f for f in frames if "stock" in f.columns and set(f["stock"]) == {"INFY"})
+    assert len(body) == 2
+    total = next(f for f in frames if len(f) == 1 and str(f.iloc[0, 0]) == "Total")
+    assert "150" in str(total.iloc[0].to_dict())      # 100 + 50 for INFY only

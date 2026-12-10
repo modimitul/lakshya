@@ -24,8 +24,8 @@ MARGIN = dict(t=50, b=20, l=10, r=10)
 
 for _msg in st.session_state.pop("reports_flash", []):
     st.success(_msg)
-trading_tab, monthly_tab, invest_tab = st.tabs(
-    ["Yearly Trading Performance", "Trading Monthly performance", "Investments"])
+trading_tab, monthly_tab, invest_tab, cash_tab = st.tabs(
+    ["Yearly Trading Performance", "Trading Monthly performance", "Investments", "Cash withdrawals"])
 _monthly_ready = False
 
 
@@ -575,6 +575,10 @@ with monthly_tab:
             if mtr.empty:
                 st.info("No trades in the selected month(s).")
             else:
+                mtr = stock_month_filter(mtr, key="rep_monthly_trades_filter")
+                if mtr.empty:
+                    st.info("No trades match the stock/month filter.")
+            if not mtr.empty:
                 mtr["Month"] = mtr["month"].dt.strftime("%b-%y")
                 _mlead = [c for c in ("Month", "stock", "type", "strike", "qty", "buy", "buy_date", "sell",
                                       "sale_date", "brokerage", "gross_profit", "roi", "source_sheet")
@@ -793,3 +797,43 @@ with invest_tab:
         st.download_button("Download investment report (Excel)", to_excel_bytes(inv_sheets),
                            f"investment_report_{state.current_user()}.xlsx",
                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
+
+# ============================================================ CASH WITHDRAWALS ==
+with cash_tab:
+    from core.cash import MONTHLY_COLUMNS, MONTHLY_HEADERS, monthly_totals
+
+    st.subheader("Cash withdrawal from profit")
+    cash_monthly = state.get_frame("cash_monthly")
+    if cash_monthly is None or cash_monthly.empty:
+        st.info("No monthly cash data yet. Fill in **Monthly capital deployed, net profit booked and "
+                "withdrawn** on the **Cash Management** page (Books section) and it shows up here.")
+    else:
+        cm = cash_monthly.copy()
+        for col in MONTHLY_COLUMNS:
+            if col not in cm.columns:
+                cm[col] = "" if col.endswith("label") else pd.NA
+        totals = monthly_totals(cm)
+        disp = pd.DataFrame({
+            MONTHLY_HEADERS["month_label"]: cm["month_label"].astype(str),
+            MONTHLY_HEADERS["capital"]: pd.to_numeric(cm["capital"], errors="coerce").map(
+                lambda v: inr(v, 2) if pd.notna(v) else ""),
+            MONTHLY_HEADERS["net_profit"]: pd.to_numeric(cm["net_profit"], errors="coerce").map(
+                lambda v: inr(v, 2) if pd.notna(v) else ""),
+            MONTHLY_HEADERS["withdraw_label"]: cm["withdraw_label"].astype(str),
+            MONTHLY_HEADERS["withdrawals"]: pd.to_numeric(cm["withdrawals"], errors="coerce").map(
+                lambda v: inr(v, 2) if pd.notna(v) else ""),
+        })
+        total_row = {
+            MONTHLY_HEADERS["month_label"]: "Total",
+            MONTHLY_HEADERS["capital"]: f"{len(disp):,} month(s)",
+            MONTHLY_HEADERS["net_profit"]: inr(totals["net_profit"], 2),
+            MONTHLY_HEADERS["withdraw_label"]: "",
+            MONTHLY_HEADERS["withdrawals"]: inr(totals["withdrawals"], 2),
+        }
+        plain_table(pd.concat([disp, pd.DataFrame([total_row])], ignore_index=True), key="tbl_cash_monthly")
+        st.markdown(f"**Total net profit booked** {inr(totals['net_profit'], prefix='₹')} · "
+                    f"**Total cash withdrawn** {inr(totals['withdrawals'], prefix='₹')} · "
+                    f"**Profit still in the account** "
+                    f"{inr(totals['net_profit'] - totals['withdrawals'], prefix='₹')}")
+        st.caption("Rows come from the Cash Management page and keep the order entered there; "
+                   "the Total line stays pinned however the table is sorted.")

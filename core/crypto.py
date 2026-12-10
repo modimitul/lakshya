@@ -70,6 +70,44 @@ def decrypt_bytes(token: str) -> bytes:
     return zlib.decompress(fernet().decrypt(token.encode("ascii")))
 
 
+# ----------------------------------------------------------- session tokens --
+SESSION_HOURS = 10  # once logged in, the browser stays signed in this long
+
+
+def make_session_token(slug: str, hours: float = SESSION_HOURS) -> str:
+    """Signed login token: survives page reloads and disconnects for `hours`.
+
+    Format: base64url("slug|expires_unix") + "." + HMAC-SHA256 hex over the
+    payload, keyed with the same secret that encrypts the data at rest. The
+    token carries no password and cannot be forged without the key file.
+    """
+    import time
+    expires = int(time.time() + hours * 3600)
+    payload = f"{slug}|{expires}"
+    sig = hmac_mod.new(_load_key(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    body = base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
+    return f"{body}.{sig}"
+
+
+def verify_session_token(token: str | None) -> str | None:
+    """Return the slug if the token is intact and not expired, else None."""
+    import time
+    if not token or "." not in token:
+        return None
+    body, sig = token.rsplit(".", 1)
+    try:
+        payload = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode("utf-8")
+        slug, expires = payload.rsplit("|", 1)
+        expected = hmac_mod.new(_load_key(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac_mod.compare_digest(sig, expected):
+            return None
+        if time.time() > int(expires):
+            return None
+        return slug
+    except (ValueError, TypeError):
+        return None
+
+
 # ---------------------------------------------------------------- passwords --
 def hash_password(password: str) -> str:
     salt = secrets.token_hex(16)
@@ -90,4 +128,5 @@ def verify_password(password: str, stored: str | None) -> bool:
         return False
 
 
-__all__ = ["encrypt_bytes", "decrypt_bytes", "hash_password", "verify_password", "InvalidToken", "fernet"]
+__all__ = ["encrypt_bytes", "decrypt_bytes", "hash_password", "verify_password", "InvalidToken", "fernet",
+           "make_session_token", "verify_session_token", "SESSION_HOURS"]

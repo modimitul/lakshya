@@ -672,9 +672,11 @@ if entries is not None and not entries.empty:
                     "sale_month": st.column_config.DateColumn("Sale month", format="MMM YY"),
                 },
             )
-            st.markdown(f"**Grand Total** — {len(ogrid):,} holding(s) · Qty "
-                        f"{pd.to_numeric(ogrid['qty'], errors='coerce').fillna(0).sum():,.0f} · Cost held "
-                        f"{inr(pd.to_numeric(ogrid['cost'], errors='coerce').fillna(0).sum(), prefix='₹')}")
+            _gt_qty = float(pd.to_numeric(ogrid["qty"], errors="coerce").fillna(0).sum())
+            _gt_cost = float(pd.to_numeric(ogrid["cost"], errors="coerce").fillna(0).sum())
+            _gt_avg = (_gt_cost / _gt_qty) if _gt_qty else 0.0
+            st.markdown(f"**Grand Total** — {len(ogrid):,} holding(s) · Qty {_gt_qty:,.0f} · Cost held "
+                        f"{inr(_gt_cost, prefix='₹')} · Avg cost {inr(_gt_avg, 2, prefix='₹')}")
             ob0, ob1, _ = st.columns([1.6, 1.2, 1.2])
             if ob1.button("Remove selected", key="open_holdings_remove"):
                 rm_rows = oedited[oedited["Remove"].fillna(False).astype(bool)]

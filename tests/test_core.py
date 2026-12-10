@@ -852,3 +852,72 @@ def test_lot_list_template_without_lookup_goes_to_other():
     assert not res.errors
     assert res.entries["sector"].iloc[0] == "OTHER"
     assert any("OTHER" in w for w in res.warnings)
+
+
+# ------------------------------------------------------------------ v3.14 ----
+def test_v314_cash_parse_amount():
+    from core.cash import parse_amount
+    assert parse_amount("6,40,000") == 640000.0
+    assert parse_amount("₹1,65,000") == 165000.0
+    assert parse_amount("(6,500)") == -6500.0
+    assert parse_amount("-2,340") == -2340.0
+    assert parse_amount(6550) == 6550.0
+    assert parse_amount("") != parse_amount("")  # nan
+    assert parse_amount(None) != parse_amount(None)  # nan
+
+
+def test_v314_cash_clean_and_totals():
+    from core.cash import clean_cash_flows, clean_cash_monthly, flows_totals, monthly_totals
+    raw_flows = pd.DataFrame({
+        "Date": ["01-Apr", "AUG_2023", None],
+        "Amount": ["6,40,000", "2,50,000", None],
+        "Withdraw Month": ["MAY_2023", None, None],
+        "Withdraw Amt": ["50,000", None, None],
+    })
+    flows = clean_cash_flows(raw_flows)
+    assert len(flows) == 2                              # the all-empty row is dropped
+    assert list(flows["deposit_label"]) == ["01-Apr", "AUG_2023"]   # labels kept verbatim
+    t = flows_totals(flows)
+    assert t["deposits"] == 890000.0 and t["withdrawals"] == 50000.0 and t["net"] == 840000.0
+
+    # duplicate "Month" headers, as the user's template has them (pandas -> Month, Month.1)
+    raw_monthly = pd.DataFrame({
+        "Month": ["01-Dec-18", "01-Jan-19"],
+        "Capital Deployed": ["1,65,000", "1,65,000"],
+        "Net Profit": ["6,550", "-2,340"],
+        "Month.1": ["31-Dec-18", ""],
+        "Cash Withdrawals": ["6,500", None],
+    })
+    monthly = clean_cash_monthly(raw_monthly)
+    assert list(monthly["month_label"]) == ["01-Dec-18", "01-Jan-19"]
+    assert list(monthly["withdraw_label"]) == ["31-Dec-18", ""]
+    mt = monthly_totals(monthly)
+    assert mt["capital"] == 330000.0 and mt["net_profit"] == 4210.0 and mt["withdrawals"] == 6500.0
+
+
+def test_v314_cash_templates_roundtrip(tmp_path, monkeypatch):
+    import io
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core.cash import flows_template, load_cash_workbook, monthly_template
+    f = io.BytesIO(flows_template()); f.name = "flows.xlsx"
+    flows = load_cash_workbook(f, "flows")
+    assert not flows.empty and flows["deposit_amount"].iloc[0] == 640000.0
+    m = io.BytesIO(monthly_template()); m.name = "monthly.xlsx"
+    monthly = load_cash_workbook(m, "monthly")
+    assert not monthly.empty and monthly["net_profit"].iloc[1] == -2340.0
+    assert monthly["withdrawals"].iloc[0] == 6500.0
+
+
+def test_v314_session_token(tmp_path, monkeypatch):
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("LAKSHYA_SECRET_KEY", "test-secret")
+    from core.crypto import make_session_token, verify_session_token
+    token = make_session_token("modimitul")
+    assert verify_session_token(token) == "modimitul"          # valid for 10 hours
+    assert verify_session_token(token[:-2] + "ab") is None     # tampered signature
+    assert verify_session_token("garbage") is None
+    assert verify_session_token(None) is None
+    expired = make_session_token("modimitul", hours=-1)
+    assert verify_session_token(expired) is None               # past its 10 hours
+    monkeypatch.setenv("LAKSHYA_SECRET_KEY", "other-secret")   # different server key
+    assert verify_session_token(token) is None

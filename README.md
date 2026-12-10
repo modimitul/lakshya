@@ -178,6 +178,25 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.14
+
+- **Cash Management page** (Books, after Investment Book) with two datasets, each with a downloadable
+  template, an upload importer, an editable grid (add, change or delete whole rows) and totals at the bottom:
+  **Cash deposits & withdrawals** (`Date | Amount | Withdraw Month | Withdraw Amt` — labels like `01-Apr`,
+  `AUG_2023` and Indian-formatted amounts like `6,40,000` are understood and kept verbatim) and
+  **Monthly capital deployed, net profit booked and withdrawn**
+  (`Month | Capital Deployed | Net Profit | Month | Cash Withdrawals`, negative profits allowed).
+- **Dashboard Reports → Cash withdrawals** — a new tab after Investments that shows the monthly
+  capital/net-profit/withdrawals table with a pinned Total row and the totals of net profit booked,
+  cash withdrawn and profit still in the account.
+- **Investment Book → Open positions** — the Grand Total line now also shows the **Average cost**
+  (total cost held ÷ total quantity) beside Qty and Cost held.
+- **Stay signed in for 10 hours** — after login the page URL carries a signed token (HMAC over the
+  server's secret key), so a reload, a dropped connection or a sleeping laptop no longer logs you out;
+  Logout forgets the token at once.
+- **Trading Monthly performance → Show the monthly trades** — stock and month filters above the list,
+  with the Total line recalculated on the filtered rows.
+
 ## What's new in v3.13
 - Investment Book → All entries: the **Sold qty column is editable**. On a sold lot, change it to
   correct the sale's quantity, or set it to **0 to un-book the sale** (the lot is fully held again and
