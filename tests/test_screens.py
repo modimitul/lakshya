@@ -1407,6 +1407,8 @@ def test_v313_sold_qty_editable():
 
 # ---------------------------------------------------------------------- v3.14
 def test_v314_cash_management_page():
+    import pandas as pd
+
     from core import store
 
     at = app("screens/cash.py")
@@ -1433,24 +1435,29 @@ def test_v314_cash_management_page():
     total_md = [m.value for m in at.markdown if "Deposits" in m.value and "**Total**" in m.value]
     assert total_md and "8,90,000" in total_md[0] and "50,000" in total_md[0]
 
-    # monthly dataset: add, save, then delete a row — whole-row add/modify/delete
-    at.session_state["cash_monthly_editor_0"] = {
+    # monthly dataset: add, save, then delete a row — whole-row add/modify/delete, dates
+    ed = next(e for e in at.get("data_editor") if "withdraw_date" in e.value.columns)
+    at.session_state[ed.key] = {
         "edited_rows": {}, "deleted_rows": [],
         "added_rows": [
-            {"month_label": "01-Dec-18", "capital": 165000.0, "net_profit": 6550.0,
-             "withdraw_label": "31-Dec-18", "withdrawals": 6500.0},
-            {"month_label": "01-Jan-19", "capital": 165000.0, "net_profit": -2340.0},
+            {"month": "2018-12-01", "capital": 165000.0, "net_profit": 6550.0,
+             "withdraw_date": "2018-12-31", "withdrawals": 6500.0},
+            {"month": "2019-01-15", "capital": 165000.0, "net_profit": -2340.0},
         ],
     }
     next(b for b in at.button if b.key == "cash_monthly_save").click()
     at.run()
+    assert not at.exception, [e.value for e in at.exception]
     saved_m = store.load_frame("owner", "cash_monthly")
     assert saved_m is not None and len(saved_m) == 2
-    at.session_state["cash_monthly_editor_2"] = {"edited_rows": {}, "added_rows": [], "deleted_rows": [1]}
+    assert list(saved_m["month"]) == [pd.Timestamp("2019-01-01"), pd.Timestamp("2018-12-01")]  # newest first
+    ed = next(e for e in at.get("data_editor") if "withdraw_date" in e.value.columns)
+    assert ed.value["month"].iloc[0] == pd.Timestamp("2019-01-01")
+    at.session_state[ed.key] = {"edited_rows": {}, "added_rows": [], "deleted_rows": [0]}
     next(b for b in at.button if b.key == "cash_monthly_save").click()
     at.run()
     saved_m = store.load_frame("owner", "cash_monthly")
-    assert len(saved_m) == 1 and saved_m["month_label"].iloc[0] == "01-Dec-18"
+    assert len(saved_m) == 1 and saved_m["month"].iloc[0] == pd.Timestamp("2018-12-01")
 
 
 def test_v314_cash_withdrawals_dashboard_tab():
@@ -1458,7 +1465,7 @@ def test_v314_cash_withdrawals_dashboard_tab():
 
     from core import store
 
-    store.save_frame("owner", "cash_monthly", pd.DataFrame({
+    store.save_frame("owner", "cash_monthly", pd.DataFrame({   # v3.14-style text labels still load
         "month_label": ["01-Dec-18", "01-Jan-19"],
         "capital": [165000.0, 165000.0],
         "net_profit": [6550.0, -2340.0],
@@ -1584,3 +1591,36 @@ def test_v315_gift_shares_to_another_user():
     at.run()
     assert any("more than" in e.value for e in at.error)
     assert float(store.load_frame("owner", "portfolio")["qty"].iloc[0]) == 12.0
+
+
+
+def test_v316_cash_monthly_autofill_on_page_and_dashboard():
+    import pandas as pd
+
+    from core import store
+
+    store.save_frame("owner", "trades", pd.DataFrame({
+        "month": pd.to_datetime(["2025-01-01", "2025-01-01"]),
+        "stock": ["NIFTY", "INFY"], "type": ["Naked Call Sell", "Equity Intraday"],
+        "qty": [50, 10], "buy": [100.0, 1500.0], "sell": [140.0, 1510.0],
+        "buy_date": pd.to_datetime(["2025-01-02", "2025-01-03"]),
+        "sale_date": pd.to_datetime(["2025-01-09", "2025-01-03"]),
+        "brokerage": [0.0, 0.0], "gross_profit": [2000.0, 100.0],
+    }))
+    store.save_frame("owner", "capital", pd.DataFrame({"month": pd.to_datetime(["2025-01-01"]),
+                                                       "Capital": [500000.0]}))
+    store.save_frame("owner", "cash_monthly", pd.DataFrame({
+        "month": pd.to_datetime(["2018-12-01"]), "capital": [165000.0], "net_profit": [6550.0],
+        "withdraw_date": pd.to_datetime(["2018-12-31"]), "withdrawals": [6500.0]}))
+
+    at = app("screens/cash.py")
+    ed = next(e for e in at.get("data_editor") if "withdraw_date" in e.value.columns)
+    v = ed.value
+    assert v["month"].iloc[0] == pd.Timestamp("2025-01-01")             # most recent month on top
+    assert v["capital"].iloc[0] == 500000.0 and v["net_profit"].iloc[0] == 2000.0   # auto-filled
+    assert v["source"].iloc[0] == "Trading Book" and v["source"].iloc[1] == "Manual"
+
+    at = app("screens/reports.py")
+    md = " | ".join(m.value for m in at.markdown)
+    assert "Total net profit booked" in md and "8,550" in md            # 2,000 F&O + 6,550 typed
+    assert "Total cash withdrawn" in md and "6,500" in md

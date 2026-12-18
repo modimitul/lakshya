@@ -889,8 +889,10 @@ def test_v314_cash_clean_and_totals():
         "Cash Withdrawals": ["6,500", None],
     })
     monthly = clean_cash_monthly(raw_monthly)
-    assert list(monthly["month_label"]) == ["01-Dec-18", "01-Jan-19"]
-    assert list(monthly["withdraw_label"]) == ["31-Dec-18", ""]
+    # real dates now, newest month first
+    assert list(monthly["month"]) == [pd.Timestamp("2019-01-01"), pd.Timestamp("2018-12-01")]
+    assert monthly["withdraw_date"].iloc[1] == pd.Timestamp("2018-12-31")
+    assert pd.isna(monthly["withdraw_date"].iloc[0])
     mt = monthly_totals(monthly)
     assert mt["capital"] == 330000.0 and mt["net_profit"] == 4210.0 and mt["withdrawals"] == 6500.0
 
@@ -905,7 +907,8 @@ def test_v314_cash_templates_roundtrip(tmp_path, monkeypatch):
     m = io.BytesIO(monthly_template()); m.name = "monthly.xlsx"
     monthly = load_cash_workbook(m, "monthly")
     assert not monthly.empty and monthly["net_profit"].iloc[1] == -2340.0
-    assert monthly["withdrawals"].iloc[0] == 6500.0
+    assert monthly["month"].iloc[0] == pd.Timestamp("2019-02-01")          # newest first
+    assert monthly["withdrawals"].iloc[2] == 6500.0
 
 
 def test_v314_session_token(tmp_path, monkeypatch):
@@ -921,3 +924,54 @@ def test_v314_session_token(tmp_path, monkeypatch):
     assert verify_session_token(expired) is None               # past its 10 hours
     monkeypatch.setenv("LAKSHYA_SECRET_KEY", "other-secret")   # different server key
     assert verify_session_token(token) is None
+
+
+
+# ------------------------------------------------------------------ v3.16 ----
+def test_v316_parse_label_date_and_migration():
+    from core.cash import normalise_monthly, parse_label_date
+    assert parse_label_date("01-Dec-18") == pd.Timestamp("2018-12-01")
+    assert parse_label_date("31-Dec-18") == pd.Timestamp("2018-12-31")
+    assert parse_label_date("AUG_2023") == pd.Timestamp("2023-08-01")
+    assert pd.isna(parse_label_date("01-Apr"))              # no year -> can't be placed
+    # a v3.14 frame (text labels) migrates to real dates, newest month first
+    old = pd.DataFrame({"month_label": ["01-Dec-18", "15-Jan-19"], "capital": [165000.0, 170000.0],
+                        "net_profit": [6550.0, -2340.0], "withdraw_label": ["31-Dec-18", ""],
+                        "withdrawals": [6500.0, None]})
+    new = normalise_monthly(old)
+    assert list(new["month"]) == [pd.Timestamp("2019-01-01"), pd.Timestamp("2018-12-01")]   # snapped to the 1st
+    assert new["withdraw_date"].iloc[1] == pd.Timestamp("2018-12-31")
+
+
+def test_v316_auto_fill_from_trading_book():
+    from core.cash import merged_monthly, trading_book_monthly
+    trades = pd.DataFrame({
+        "month": pd.to_datetime(["2025-01-01", "2025-01-01", "2025-02-01", "2025-02-01"]),
+        "stock": ["NIFTY", "INFY", "BANKNIFTY", "EQUITY"],
+        "type": ["Naked Call Sell", "Equity Intraday", "Iron Condor", "Brokerages"],
+        "qty": [50, 10, 15, 1], "buy": [100.0, 1500.0, 200.0, 0.0], "sell": [140.0, 1510.0, 180.0, 0.0],
+        "buy_date": pd.to_datetime(["2025-01-02", "2025-01-03", "2025-02-02", "2025-02-28"]),
+        "sale_date": pd.to_datetime(["2025-01-09", "2025-01-03", "2025-02-09", "2025-02-28"]),
+        "gross_profit": [2000.0, 100.0, -300.0, -50.0],
+    })
+    capital = pd.DataFrame({"month": pd.to_datetime(["2025-01-01", "2025-03-01"]), "Capital": [500000.0, 600000.0]})
+    auto = trading_book_monthly(trades, capital)
+    a = auto.set_index("month")
+    assert a.at[pd.Timestamp("2025-01-01"), "net_profit"] == 2000.0     # F&O only: equity + charges excluded
+    assert a.at[pd.Timestamp("2025-02-01"), "net_profit"] == -300.0
+    assert a.at[pd.Timestamp("2025-01-01"), "capital"] == 500000.0
+    assert a.at[pd.Timestamp("2025-03-01"), "capital"] == 600000.0      # capital-only month still listed
+
+    stored = pd.DataFrame({"month": pd.to_datetime(["2025-01-01", "2018-12-01"]),
+                           "capital": [1.0, 165000.0], "net_profit": [1.0, 6550.0],
+                           "withdraw_date": pd.to_datetime(["2025-01-31", "2018-12-31"]),
+                           "withdrawals": [1500.0, 6500.0]})
+    m = merged_monthly(stored, auto)
+    assert list(m["month"]) == sorted(m["month"], reverse=True)          # newest on top
+    jan = m[m["month"] == pd.Timestamp("2025-01-01")].iloc[0]
+    assert jan["capital"] == 500000.0 and jan["net_profit"] == 2000.0    # Trading Book overrides typed values
+    assert jan["withdrawals"] == 1500.0 and jan["source"] == "Trading Book"   # withdrawal kept
+    dec = m[m["month"] == pd.Timestamp("2018-12-01")].iloc[0]
+    assert dec["capital"] == 165000.0 and dec["source"] == "Manual"      # history untouched
+    feb = m[m["month"] == pd.Timestamp("2025-02-01")].iloc[0]
+    assert feb["net_profit"] == -300.0 and pd.isna(feb["withdrawals"])

@@ -178,6 +178,18 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.16
+
+- **Cash Management → Monthly capital deployed, net profit booked and withdrawn** reworked:
+  - **Month** and **Withdrawal Date** are real date columns (calendar pickers). Month is stored as the 1st
+    of the month. Rows saved in v3.14 as text (`01-Dec-18`, `AUG_2023`) are converted automatically.
+  - **Most recent month on top**, on the page and on Dashboard Reports → Cash withdrawals.
+  - **Capital Deployed** fills itself from Trading Book → Monthly capital.
+  - **Net Profit** fills itself from Futures & Options trades (the same figure as Dashboard Reports
+    with Category = Futures & Options; equity trades and charges are not counted).
+  - Auto-filled months are marked **Trading Book** in a new *Filled from* column; older months you typed
+    stay as entered (*Manual*). Cash withdrawals are always yours to enter.
+
 ## What's new in v3.15
 
 - **Gift shares to another user** — Investment Book → Entries saved → All entries now has **Gift to**

@@ -37,30 +37,7 @@ def bar_signed(x, y, title, text=None, height=360, yaxis="₹"):
     return fig
 
 
-EQUITY_TRADE_TYPES = {"Equity", "Equity Intraday", "Equity Delivery"}
-
-
-def trade_category(row) -> str:
-    """Equity / ETF / MF / Debt / Futures & Options / Charges, from the trade's type and
-    (for cash trades) the stock's sector out of Stocks Management."""
-    t = canonical(row.get("type"))
-    if t == CHARGE_TYPE:
-        return "Charges"
-    if t == "Debt":
-        return "Debt"
-    if t in EQUITY_TRADE_TYPES or t == OTHER_TYPE or not t:
-        blob = f"{row.get('sector', '')} {row.get('stock', '')}".upper()
-        if "LIQUID" in blob:
-            return "Liquid Fund"
-        if "ETF" in blob or "BEES" in blob:
-            return "ETF"
-        if "MUTUAL" in blob or " MF" in f" {blob}":
-            return "Mutual Fund"
-        return "Equity"
-    return "Futures & Options"
-
-
-CATEGORY_ORDER = ["Equity", "Futures & Options", "ETF", "Debt", "Liquid Fund", "Mutual Fund"]
+from core.categories import CATEGORY_ORDER, EQUITY_TRADE_TYPES, trade_category  # noqa: E402
 
 
 def invest_sales_for_owner():
@@ -800,40 +777,41 @@ with invest_tab:
 
 # ============================================================ CASH WITHDRAWALS ==
 with cash_tab:
-    from core.cash import MONTHLY_COLUMNS, MONTHLY_HEADERS, monthly_totals
+    from core.cash import MONTHLY_HEADERS, merged_monthly, monthly_totals, trading_book_monthly
 
     st.subheader("Cash withdrawal from profit")
-    cash_monthly = state.get_frame("cash_monthly")
-    if cash_monthly is None or cash_monthly.empty:
+    cm = merged_monthly(state.get_frame("cash_monthly"),
+                        trading_book_monthly(state.get_frame("trades"), state.get_frame("capital")))
+    if cm.empty:
         st.info("No monthly cash data yet. Fill in **Monthly capital deployed, net profit booked and "
-                "withdrawn** on the **Cash Management** page (Books section) and it shows up here.")
+                "withdrawn** on the **Cash Management** page (Books section), or enter Monthly capital and "
+                "F&O trades in the Trading Book, and it shows up here.")
     else:
-        cm = cash_monthly.copy()
-        for col in MONTHLY_COLUMNS:
-            if col not in cm.columns:
-                cm[col] = "" if col.endswith("label") else pd.NA
         totals = monthly_totals(cm)
+        _money = lambda v: inr(v, 2) if pd.notna(v) else ""  # noqa: E731
+        _date = lambda v: pd.Timestamp(v).strftime("%d-%b-%y") if pd.notna(v) else ""  # noqa: E731
         disp = pd.DataFrame({
-            MONTHLY_HEADERS["month_label"]: cm["month_label"].astype(str),
-            MONTHLY_HEADERS["capital"]: pd.to_numeric(cm["capital"], errors="coerce").map(
-                lambda v: inr(v, 2) if pd.notna(v) else ""),
-            MONTHLY_HEADERS["net_profit"]: pd.to_numeric(cm["net_profit"], errors="coerce").map(
-                lambda v: inr(v, 2) if pd.notna(v) else ""),
-            MONTHLY_HEADERS["withdraw_label"]: cm["withdraw_label"].astype(str),
-            MONTHLY_HEADERS["withdrawals"]: pd.to_numeric(cm["withdrawals"], errors="coerce").map(
-                lambda v: inr(v, 2) if pd.notna(v) else ""),
+            MONTHLY_HEADERS["month"]: cm["month"].map(_date),
+            MONTHLY_HEADERS["capital"]: pd.to_numeric(cm["capital"], errors="coerce").map(_money),
+            MONTHLY_HEADERS["net_profit"]: pd.to_numeric(cm["net_profit"], errors="coerce").map(_money),
+            MONTHLY_HEADERS["withdraw_date"]: cm["withdraw_date"].map(_date),
+            MONTHLY_HEADERS["withdrawals"]: pd.to_numeric(cm["withdrawals"], errors="coerce").map(_money),
+            "Filled from": cm["source"],
         })
         total_row = {
-            MONTHLY_HEADERS["month_label"]: "Total",
+            MONTHLY_HEADERS["month"]: "Total",
             MONTHLY_HEADERS["capital"]: f"{len(disp):,} month(s)",
             MONTHLY_HEADERS["net_profit"]: inr(totals["net_profit"], 2),
-            MONTHLY_HEADERS["withdraw_label"]: "",
+            MONTHLY_HEADERS["withdraw_date"]: "",
             MONTHLY_HEADERS["withdrawals"]: inr(totals["withdrawals"], 2),
+            "Filled from": "",
         }
         plain_table(pd.concat([disp, pd.DataFrame([total_row])], ignore_index=True), key="tbl_cash_monthly")
         st.markdown(f"**Total net profit booked** {inr(totals['net_profit'], prefix='₹')} · "
                     f"**Total cash withdrawn** {inr(totals['withdrawals'], prefix='₹')} · "
                     f"**Profit still in the account** "
                     f"{inr(totals['net_profit'] - totals['withdrawals'], prefix='₹')}")
-        st.caption("Rows come from the Cash Management page and keep the order entered there; "
-                   "the Total line stays pinned however the table is sorted.")
+        st.caption("Newest month first. Capital deployed and net profit come from the Trading Book (monthly "
+                   "capital and Futures & Options profit) where it covers the month — marked *Trading Book* — "
+                   "and from the Cash Management page otherwise. The Total line stays pinned however the "
+                   "table is sorted.")
