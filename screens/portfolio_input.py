@@ -384,7 +384,9 @@ if entries is not None and not entries.empty:
                        "to book a sale of the whole lot — the lot then moves out of this list into Profit booked "
                        "on the Dashboard. **Sold qty is editable too**: set it with Sale date/price to book a "
                        "partial sale, change it on a sold lot to correct the sale's quantity, or set it to 0 "
-                       "to un-book the sale. A partly-sold lot stays here.")
+                       "to un-book the sale. A partly-sold lot stays here. **Gift to**: pick another user (and a Gift qty, "
+                       "or leave it blank for the whole unsold lot) and press **Gift shares** to move those shares "
+                       "into their Investment Book at the same buy month and price.")
 
             buys_mask_all = (entries["side"].astype(str).str.lower() != "sell"
                              if "side" in entries.columns else pd.Series(True, index=entries.index))
@@ -451,6 +453,10 @@ if entries is not None and not entries.empty:
             order = base.index
             grid = base.copy()
             grid.insert(0, "Remove", False)
+            # Gift shares to another user: pick the recipient (and optionally a quantity) on the row.
+            _gift_users = {u["name"]: u["slug"] for u in state.users() if u["slug"] != state.current_user()}
+            grid["gift_to"] = pd.Series([None] * len(grid), index=grid.index, dtype="object")
+            grid["gift_qty"] = pd.Series([float("nan")] * len(grid), index=grid.index, dtype="float64")
             sector_options = sorted(set(COMMON_SECTORS) | set(entries["sector"].dropna().astype(str))) if "sector" in entries.columns else COMMON_SECTORS
             edited = st.data_editor(
                 grid, hide_index=True, width="stretch", height=min(len(grid) + 1, 14) * 35 + 3,
@@ -474,6 +480,12 @@ if entries is not None and not entries.empty:
                                                                "date/price to book a partial sale (leave it to sell the whole lot)."),
                     "charges": st.column_config.NumberColumn("Charges", format="%.2f"),
                     "gift": st.column_config.NumberColumn("Gift", format="%.0f"),
+                    "gift_to": st.column_config.SelectboxColumn(
+                        "Gift to", options=sorted(_gift_users), required=False,
+                        help="Pick the family member to gift this lot's shares to, then press Gift shares."),
+                    "gift_qty": st.column_config.NumberColumn(
+                        "Gift qty", min_value=0.0, format="%.0f",
+                        help="Shares to gift from this lot. Leave blank to gift everything still held in the lot."),
                 },
             )
             _gt_qty = pd.to_numeric(grid.get("qty"), errors="coerce").fillna(0).sum()
@@ -614,6 +626,78 @@ if entries is not None and not entries.empty:
                     remaining = entries.drop(index=order[remove_mask]).reset_index(drop=True)
                     save_portfolio(remaining if not remaining.empty else None, state.get_meta().get("portfolio_source", ""))
                     st.rerun()
+            if not _gift_users:
+                st.caption("Gifting needs another user — add one under User management.")
+            elif st.button("Gift shares", key="portfolio_gift",
+                           help="Moves the shares on rows with a Gift to user into that user's Investment Book."):
+                gift_rows = [(pos, idx) for pos, idx in enumerate(order)
+                             if str(edited.iloc[pos]["gift_to"] or "").strip() in _gift_users]
+                if not gift_rows:
+                    st.info("Pick a user in **Gift to** on at least one row first.")
+                else:
+                    updated = entries.copy()
+                    recips: dict = {}
+                    gift_errors, gift_log, drop_idx = [], [], []
+                    for pos, idx in gift_rows:
+                        to_name = str(edited.iloc[pos]["gift_to"]).strip()
+                        row = entries.loc[idx]
+                        g_stock = str(row.get("stock") or "").strip().upper()
+                        lot_qty = float(pd.to_numeric(pd.Series([row.get("qty")]), errors="coerce").fillna(0).iloc[0])
+                        sold_q = float(_sold_map.get(idx, 0.0))
+                        avail = lot_qty - sold_q
+                        g_qty = pd.to_numeric(pd.Series([edited.iloc[pos]["gift_qty"]]), errors="coerce").iloc[0]
+                        g_qty = avail if pd.isna(g_qty) or float(g_qty) == 0 else float(g_qty)
+                        if avail <= 1e-9:
+                            gift_errors.append(f"{g_stock}: nothing left to gift in this lot.")
+                            continue
+                        if g_qty > avail + 1e-9:
+                            gift_errors.append(f"{g_stock}: Gift qty ({g_qty:g}) is more than the {avail:g} still "
+                                               "held in this lot.")
+                            continue
+                        buy_p = float(pd.to_numeric(pd.Series([row.get("buy")]), errors="coerce").fillna(0).iloc[0])
+                        res = entry_from_form(row.get("month"), str(row.get("sector") or ""), g_stock,
+                                              g_qty, buy_p, round(g_qty * buy_p, 2))
+                        if not res.ok:
+                            show_messages(res)
+                            gift_errors.append(f"{g_stock}: could not create the gifted lot.")
+                            continue
+                        recips.setdefault(_gift_users[to_name], []).append(res.entries)
+                        new_qty = lot_qty - g_qty
+                        if new_qty <= 1e-9:
+                            drop_idx.append(idx)
+                        else:
+                            updated.at[idx, "qty"] = new_qty
+                            if "cost" in updated.columns:
+                                updated.at[idx, "cost"] = new_qty * buy_p
+                        gift_log.append({"date": dt.date.today().isoformat(), "stock": g_stock, "qty": g_qty,
+                                         "buy": buy_p, "to": to_name,
+                                         "bought": f"{pd.Timestamp(row.get('month')):%b-%y}"
+                                                   if pd.notna(row.get("month")) else ""})
+                    if gift_errors:
+                        for e_ in gift_errors:
+                            st.error(e_)
+                        st.warning("Nothing was gifted — fix the rows above and press Gift shares again.")
+                    else:
+                        for slug, pieces in recips.items():
+                            theirs = state.get_frame("portfolio", slug=slug)
+                            combined = pd.concat(([theirs] if theirs is not None and not theirs.empty else [])
+                                                 + pieces, ignore_index=True)
+                            state.put_frame("portfolio", combined, slug=slug)
+                        updated = updated.drop(index=drop_idx).reset_index(drop=True)
+                        save_portfolio(updated if not updated.empty else None,
+                                       state.get_meta().get("portfolio_source", "manual entry"))
+                        state.put_meta({"gifts_out": list(state.get_meta().get("gifts_out", [])) + gift_log})
+                        st.session_state["investbook_flash"] = [
+                            "Gifted " + "; ".join(f"{g['qty']:g} {g['stock']} to {g['to']}" for g in gift_log)
+                            + " — the shares left this book and were added to the recipient's Investment Book "
+                              "at the same buy month and price (no profit booked)."]
+                        st.rerun()
+            _gifts_out = state.get_meta().get("gifts_out", [])
+            if _gifts_out:
+                with st.popover(f"Gifts given ({len(_gifts_out)})"):
+                    st.dataframe(pd.DataFrame(_gifts_out).rename(columns={
+                        "date": "Gifted on", "stock": "Stock", "qty": "Qty", "buy": "Buy price",
+                        "bought": "Bought", "to": "Gifted to"}), hide_index=True)
             confirm = r2.checkbox("I want to delete every holding for this owner", key="portfolio_confirm")
             if confirm and r2.button("Delete all holdings", key="portfolio_delete_all"):
                 save_portfolio(None, "")

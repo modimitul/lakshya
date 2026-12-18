@@ -1530,3 +1530,57 @@ def test_v314_monthly_trades_filters_and_total():
     assert len(body) == 2
     total = next(f for f in frames if len(f) == 1 and str(f.iloc[0, 0]) == "Total")
     assert "150" in str(total.iloc[0].to_dict())      # 100 + 50 for INFY only
+
+
+def test_v315_gift_shares_to_another_user():
+    import pandas as pd
+
+    from core import store
+    from core.portfolio import clean_portfolio
+
+    users = store.load_users()
+    users = store.add_user(users, "Owner"); store.save_users(users)
+    users = store.add_user(users, "Priya"); store.save_users(users)
+    raw = pd.DataFrame({
+        "Month": ["2025-01-01", "2025-02-01"],
+        "Sector": ["Energy", "IT"],
+        "Stock": ["RELIANCE", "INFY"],
+        "QTY": [20, 10],
+        "Buy Price": [1000.0, 1500.0],
+    })
+    store.save_frame("owner", "portfolio", clean_portfolio(raw).entries)
+    store.save_frame("priya", "portfolio", clean_portfolio(pd.DataFrame({
+        "Month": ["2024-06-01"], "Sector": ["IT"], "Stock": ["TCS"], "QTY": [5], "Buy Price": [3500.0]})).entries)
+
+    at = app("screens/portfolio_input.py")
+    editor = next(e for e in at.get("data_editor") if "gift_to" in e.value.columns)
+    # grid sorted by stock: INFY (pos 0), RELIANCE (pos 1). Gift 8 RELIANCE + all INFY to Priya.
+    at.session_state[editor.key] = {"edited_rows": {"1": {"gift_to": "Priya", "gift_qty": 8},
+                                                    "0": {"gift_to": "Priya"}},
+                                    "added_rows": [], "deleted_rows": []}
+    next(b for b in at.button if b.key == "portfolio_gift").click()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+
+    mine = store.load_frame("owner", "portfolio")
+    assert list(mine["stock"]) == ["RELIANCE"]                     # INFY lot gifted whole -> gone
+    assert float(mine["qty"].iloc[0]) == 12.0 and float(mine["cost"].iloc[0]) == 12000.0
+    theirs = store.load_frame("priya", "portfolio")
+    got = theirs.set_index("stock")
+    assert float(got.loc["RELIANCE", "qty"]) == 8.0 and float(got.loc["RELIANCE", "buy"]) == 1000.0
+    assert pd.Timestamp(got.loc["RELIANCE", "month"]) == pd.Timestamp("2025-01-01")   # holding period carries
+    assert float(got.loc["INFY", "qty"]) == 10.0 and float(got.loc["INFY", "gift"]) == 15000.0
+    assert "TCS" in got.index                                      # recipient's own lots untouched
+    assert any("Gifted" in s.value for s in at.success)
+    meta = store.load_json("owner", "meta", {})
+    assert len(meta.get("gifts_out", [])) == 2
+
+    # too many shares -> refused, nothing changes
+    at = app("screens/portfolio_input.py")
+    editor = next(e for e in at.get("data_editor") if "gift_to" in e.value.columns)
+    at.session_state[editor.key] = {"edited_rows": {"0": {"gift_to": "Priya", "gift_qty": 50}},
+                                    "added_rows": [], "deleted_rows": []}
+    next(b for b in at.button if b.key == "portfolio_gift").click()
+    at.run()
+    assert any("more than" in e.value for e in at.error)
+    assert float(store.load_frame("owner", "portfolio")["qty"].iloc[0]) == 12.0

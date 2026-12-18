@@ -178,6 +178,15 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.15
+
+- **Gift shares to another user** — Investment Book → Entries saved → All entries now has **Gift to**
+  (a dropdown of the other users) and **Gift qty** columns. Pick the recipient on a lot (and a quantity,
+  or leave it blank for everything still held in that lot) and press **Gift shares**. The shares leave
+  the giver's book (the lot shrinks, or disappears if gifted whole) and are added to the recipient's
+  Investment Book at the **same buy month and buy price**, with the Gift amount set to the cost value —
+  no profit is booked. A **Gifts given** list keeps the history.
+
 ## What's new in v3.14
 
 - **Cash Management page** (Books, after Investment Book) with two datasets, each with a downloadable
