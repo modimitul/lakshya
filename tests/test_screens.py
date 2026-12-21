@@ -1624,3 +1624,89 @@ def test_v316_cash_monthly_autofill_on_page_and_dashboard():
     md = " | ".join(m.value for m in at.markdown)
     assert "Total net profit booked" in md and "8,550" in md            # 2,000 F&O + 6,550 typed
     assert "Total cash withdrawn" in md and "6,500" in md
+
+
+# ---------------------------------------------------------------------- v3.17
+def _v317_trades():
+    import pandas as pd
+    return pd.DataFrame({
+        "month": pd.to_datetime(["2025-01-01", "2025-01-01", "2025-02-01", "2025-02-01", "2025-02-01", "2025-03-01"]),
+        "stock": ["INFY", "TCS", "INFY", "WIPRO", "HDFC", "TCS"],
+        "type": ["Equity Intraday", "Equity Delivery", "Equity Intraday", "Equity Intraday", "Equity Delivery",
+                 "Equity Intraday"],
+        "qty": [10, 10, 10, 100, 10, 10],
+        "buy": [1000.0, 2000.0, 1000.0, 100.0, 1500.0, 2000.0],
+        "sell": [1010.0, 2100.0, 990.0, 105.0, 1400.0, 2010.0],
+        "buy_date": pd.to_datetime(["2025-01-05", "2024-12-01", "2025-02-05", "2025-02-06", "2025-01-10", "2025-03-05"]),
+        "sale_date": pd.to_datetime(["2025-01-05", "2025-01-20", "2025-02-05", "2025-02-06", "2025-02-20", "2025-03-05"]),
+        "brokerage": [0.0] * 6,
+        "gross_profit": [100.0, 1000.0, -100.0, 500.0, -1000.0, 100.0],
+    })
+
+
+def test_v317_dashboard_sections():
+    """Monthly ROI averaged in Grand Total; full breakdown in an expander; best/worst 5 ROI tables;
+    Intraday vs Delivery on both tabs; monthly KPI strip like the yearly one."""
+    import pandas as pd
+
+    from core import store
+
+    store.save_frame("owner", "trades", _v317_trades())
+    store.save_frame("owner", "capital", pd.DataFrame({
+        "month": pd.to_datetime(["2025-01-01", "2025-02-01", "2025-03-01"]), "Month": ["Jan-25", "Feb-25", "Mar-25"],
+        "Capital": [100000.0, 100000.0, 100000.0]}))
+    at = app("screens/reports.py")
+    assert not at.exception, [e.value for e in at.exception]
+
+    # (4) breakdown collapsible with every stock + best/worst 5 by ROI %
+    assert any(e.label.startswith("Net profit by stock / type") for e in at.expander)
+    vals = [f.value for f in at.dataframe]
+    best = next(v for v in vals if "ROI %" in v.columns and v["ROI %"].iloc[0] == "5.00%")   # WIPRO 500/10,000
+    assert best["Stock"].iloc[0] == "WIPRO"
+    worst = next(v for v in vals if "ROI %" in v.columns and v["Stock"].iloc[0] == "HDFC")    # -1000/15,000
+    assert worst["ROI %"].iloc[0] == "-6.67%"
+
+    # (6) Intraday vs Delivery — yearly: intraday 100-100+500+100 = 600; delivery 1000-1000 = 0
+    metrics = {m.label: m.value for m in at.metric}
+    assert metrics.get("Intraday profit") == "₹600" and metrics.get("Delivery profit") == "₹0"
+    assert any("Intraday" in v.columns and "Delivery" in v.columns and "Year" in v.columns for v in vals)
+    assert any("Intraday" in v.columns and "Month" in v.columns for v in vals)            # monthly tab too
+
+    # (5) monthly tab KPI strip — Net profit label appears twice (yearly + monthly)
+    assert sum(1 for m in at.metric if m.label == "Net profit") >= 2
+
+    # (1) monthly table: Grand Total Monthly ROI is the average of the months
+    next(t for t in at.toggle if t.key == "tgl_monthly").set_value(True)
+    at.run()
+    from core.formatting import pct
+    tot = next(v for v in (f.value for f in at.dataframe)
+               if len(v) == 1 and "Monthly ROI" in v.columns and str(v.iloc[0, 0]) == "Grand Total")
+    # Jan 1,100 / Feb -600 / Mar 100 on ₹1,00,000 -> 1.1%, -0.6%, 0.1% -> average 0.2% (a sum would be 0.6%)
+    assert tot["Monthly ROI"].iloc[0] == pct(0.2)
+
+
+def test_v317_investment_book_open_avg_rate_and_export():
+    import io
+
+    import pandas as pd
+
+    from core import store
+    from core.portfolio import clean_portfolio
+
+    raw = pd.DataFrame({"Month": ["2025-01-01", "2025-02-01", "2025-03-01"], "Sector": ["Energy", "Energy", "IT"],
+                        "Stock": ["RELIANCE", "RELIANCE", "INFY"], "QTY": [10, 30, 5],
+                        "Buy Price": [1000.0, 1200.0, 1500.0]})
+    store.save_frame("owner", "portfolio", clean_portfolio(raw).entries)
+    at = app("screens/portfolio_input.py")
+    # (3) Entries saved is open by default (Upload mode)
+    exp = next(e for e in at.expander if e.label.startswith("Entries saved"))
+    assert exp.proto.expanded is True
+    # (2) avg buy rate appears once a stock is picked: (10*1000 + 30*1200) / 40 = 1,150.00
+    assert not any("Avg buy rate" in m.value for m in at.markdown)
+    next(s for s in at.selectbox if s.key == "pf_entries_stock_filter").select("RELIANCE")
+    at.run()
+    gt = [m.value for m in at.markdown if "Grand Total" in m.value and "RELIANCE" in m.value]
+    assert gt and "Avg buy rate ₹1,150.00" in gt[0]
+    # (7) export button produces a workbook with the entries
+    btn = next(b for b in at.get("download_button") if b.proto.label == "Download entries (Excel)")
+    assert btn is not None

@@ -8,8 +8,8 @@ from core import state
 from core.benchmarks import Z_COLUMN, cagr_table, comparison_table, get_monthly, period_label
 from core.filters import plain_table, stock_month_filter
 from core.formatting import inr, pct
-from core.metrics import (breakdown, brokerage_table, cagr_from_monthly, capital_table, kpis, monthly_summary,
-                          to_excel_bytes, yearly_summary, yearly_with_total)
+from core.metrics import (breakdown, brokerage_table, cagr_from_monthly, capital_table, charge_mask, kpis,
+                          monthly_summary, settled_only, to_excel_bytes, yearly_summary, yearly_with_total)
 from core.strategies import CHARGE_TYPE, NON_OPTION_TYPES, OTHER_TYPE, canonical
 from core.portfolio import (ASSET_CLASSES, asset_class_summary, filter_entries, holdings, match_sales,
                             sales_summary, sector_allocation, sector_class_map, with_asset_class,
@@ -55,6 +55,80 @@ def invest_sales_for_owner():
 DEFAULT_BENCH_SERIES = ["GOLD BEES", "SILVER BEES", "Nifty ROI", "BANK NIFTY ROI", "NIFTY IT ROI", "NASDAQ ROI", "DJI ROI"]
 
 
+def stock_roi_table(trades: pd.DataFrame) -> pd.DataFrame:
+    """Per stock: trades, net profit, amount deployed and ROI % (= net profit ÷ amount deployed × 100).
+    Amount deployed per trade = margin × lots for F&O when present, else cost value, else Qty × Buy.
+    Settled trades only; standalone charge entries are left out."""
+    if trades is None or trades.empty or "stock" not in trades.columns:
+        return pd.DataFrame(columns=["Stock", "Trades", "Net Profit", "Deployed", "ROI %"])
+    t = settled_only(trades)
+    if t.empty:
+        return pd.DataFrame(columns=["Stock", "Trades", "Net Profit", "Deployed", "ROI %"])
+    t = t[~charge_mask(t)].copy()
+    num = lambda c: pd.to_numeric(t[c], errors="coerce") if c in t.columns else pd.Series(float("nan"), index=t.index)  # noqa: E731
+    qb = num("qty").abs() * num("buy").abs()
+    deployed = num("inv_amount").where(num("inv_amount") > 0)
+    deployed = deployed.fillna(num("cost_value").where(num("cost_value") > 0)).fillna(qb)
+    t["_dep"] = deployed.fillna(0.0)
+    t["_gp"] = num("gross_profit").fillna(0.0)
+    g = t.groupby(t["stock"].astype(str))
+    out = pd.DataFrame({"Trades": g.size(), "Net Profit": g["_gp"].sum(), "Deployed": g["_dep"].sum()})
+    out = out[out["Deployed"] > 0]
+    out["ROI %"] = out["Net Profit"] / out["Deployed"] * 100
+    return out.reset_index().rename(columns={"stock": "Stock"})
+
+
+def intraday_delivery_section(sub: pd.DataFrame, labels: pd.Series, label_name: str, key: str,
+                              order: list | None = None) -> None:
+    """Intraday vs Delivery profit, grouped by year or month (labels aligned to sub's index).
+    Intraday = Gross Profit of Equity Intraday trades; Delivery = Profit/Loss of Equity Delivery
+    trades (Investment Book sales included)."""
+    st.subheader("Intraday vs Delivery profit")
+    if sub is None or sub.empty or "type" not in sub.columns:
+        st.info("No Intraday or Delivery trades in this selection.")
+        return
+    types = sub["type"].map(canonical)
+    gp = pd.to_numeric(sub.get("gross_profit"), errors="coerce").fillna(0.0)
+    pl = pd.to_numeric(sub.get("pl"), errors="coerce") if "pl" in sub.columns else pd.Series(float("nan"), index=sub.index)
+    deliv_val = pl.where(pl.notna(), gp)
+    frame = pd.DataFrame({
+        label_name: labels.astype(str).values,
+        "Intraday": gp.where(types == "Equity Intraday", 0.0).values,
+        "Delivery": deliv_val.where(types == "Equity Delivery", 0.0).values,
+        "_is": (types.isin(["Equity Intraday", "Equity Delivery"])).values,
+    })
+    frame = frame[frame["_is"]]
+    if frame.empty:
+        st.info("No Intraday or Delivery trades in this selection.")
+        return
+    piv = frame.groupby(label_name, sort=False)[["Intraday", "Delivery"]].sum()
+    if order:
+        piv = piv.reindex([o for o in order if o in piv.index])
+    piv["Total"] = piv["Intraday"] + piv["Delivery"]
+    ti, td = float(piv["Intraday"].sum()), float(piv["Delivery"].sum())
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Intraday profit", inr(ti, prefix="₹"))
+    m2.metric("Delivery profit", inr(td, prefix="₹"))
+    m3.metric("Intraday + Delivery", inr(ti + td, prefix="₹"))
+    fig = go.Figure()
+    fig.add_bar(name="Intraday", x=piv.index.astype(str), y=piv["Intraday"], marker_color=BLUE,
+                hovertemplate="%{x}<br>Intraday ₹%{y:,.0f}<extra></extra>")
+    fig.add_bar(name="Delivery", x=piv.index.astype(str), y=piv["Delivery"], marker_color="#F2A541",
+                hovertemplate="%{x}<br>Delivery ₹%{y:,.0f}<extra></extra>")
+    fig.update_layout(barmode="group", title=f"Intraday vs Delivery profit by {label_name.lower()}",
+                      yaxis_title="₹", margin=MARGIN, height=340, xaxis=dict(type="category"),
+                      legend=dict(orientation="h", y=-0.2))
+    st.plotly_chart(fig, width="stretch", key=f"{key}_chart")
+    shown = piv.reset_index()
+    shown = pd.concat([shown, pd.DataFrame([{label_name: "Grand Total", "Intraday": ti, "Delivery": td,
+                                              "Total": ti + td}])], ignore_index=True)
+    for c in ("Intraday", "Delivery", "Total"):
+        shown[c] = shown[c].map(inr)
+    plain_table(shown, key=key, full_height=len(shown) <= 25)
+    st.caption("Intraday = Gross Profit of Equity Intraday trades; Delivery = Profit/Loss of Equity Delivery "
+               "trades, including Investment Book sales. F&O, ETF and other categories are not in this section.")
+
+
 def monthly_table_frame(summary: pd.DataFrame, k: dict) -> pd.DataFrame:
     table = pd.DataFrame({
         "Month": summary["Month"],
@@ -72,7 +146,7 @@ def monthly_table_frame(summary: pd.DataFrame, k: dict) -> pd.DataFrame:
         "Average of Capital": inr(cap_mean) if pd.notna(cap_mean) else "—",
         "Net Profit": inr(gp.sum()),
         "Brokerage": inr(pd.to_numeric(summary["Brokerage"], errors="coerce").sum()),
-        "Monthly ROI": pct(summary["Monthly ROI"].sum(min_count=1)) if summary["Monthly ROI"].notna().any() else "—",
+        "Monthly ROI": pct(summary["Monthly ROI"].mean()) if summary["Monthly ROI"].notna().any() else "—",
         "Trades": int(summary["Trades"].sum()),
         "Win rate %": pct(k["win_rate"], 1) if k.get("win_rate") is not None else "—",
     }])
@@ -247,6 +321,10 @@ with trading_tab:
                        + "Investments = average of the year's monthly capital; Yearly ROI = Net Profit ÷ Investments × 100. "
                        "Grand Total averages Investments and ROI across years and sums the rest.")
 
+            _yl = period_label(trades["month"], basis) if not trades.empty else pd.Series(dtype=str)
+            intraday_delivery_section(trades, _yl, "Year", "tbl_intra_deliv_yearly",
+                                      order=sorted(pd.Series(_yl).dropna().astype(str).unique()))
+
             # ----------------------------------------- vs benchmarks (table, then one simple chart)
             def overall_bar(frame: pd.DataFrame, label_col: str, total_label: str, title: str, key: str) -> None:
                 """One horizontal bar per series for the total/overall row; the owner's bar highlighted."""
@@ -295,17 +373,45 @@ with trading_tab:
             dimensions = [c for c in ("stock", "type") if c in trades]
             if dimensions:
                 st.subheader("Breakdown")
-                by = st.selectbox("Group by", dimensions, format_func=str.title)
-                bd = breakdown(trades, by)
-                top = bd.head(12)
-                st.plotly_chart(bar_signed(top[by.title()].astype(str), top["Net Profit"], f"Net profit by {by} (top 12)", height=340),
-                                width="stretch", key="breakdown_chart")
-                shown_bd = bd.copy()
-                shown_bd["Net Profit"] = shown_bd["Net Profit"].map(inr)
-                shown_bd["Win rate"] = shown_bd["Win rate"].map(lambda v: pct(v, 1))
-                if "Avg trade ROI" in shown_bd:
-                    shown_bd["Avg trade ROI"] = shown_bd["Avg trade ROI"].map(pct)
-                plain_table(shown_bd, key="tbl_breakdown")
+                with st.expander("Net profit by stock / type — all", expanded=False):
+                    by = st.selectbox("Group by", dimensions, format_func=str.title)
+                    bd = breakdown(trades, by)
+                    if not bd.empty:
+                        st.plotly_chart(bar_signed(bd[by.title()].astype(str), bd["Net Profit"],
+                                                   f"Net profit by {by} (all {len(bd)})",
+                                                   height=max(340, min(700, 18 * len(bd)))),
+                                        width="stretch", key="breakdown_chart")
+                    shown_bd = bd.copy()
+                    if not shown_bd.empty:
+                        shown_bd["Net Profit"] = shown_bd["Net Profit"].map(inr)
+                        shown_bd["Win rate"] = shown_bd["Win rate"].map(lambda v: pct(v, 1))
+                        if "Avg trade ROI" in shown_bd:
+                            shown_bd["Avg trade ROI"] = shown_bd["Avg trade ROI"].map(pct)
+                    plain_table(shown_bd, key="tbl_breakdown")
+
+                sr = stock_roi_table(trades)
+                if not sr.empty:
+                    st.markdown("**Top 5 best and worst return stocks (ROI %)**")
+                    best5 = sr.sort_values("ROI %", ascending=False).head(5)
+                    worst5 = sr.sort_values("ROI %", ascending=True).head(5)
+
+                    def _roi_view(f: pd.DataFrame) -> pd.DataFrame:
+                        return pd.DataFrame({
+                            "Stock": f["Stock"], "Trades": f["Trades"].astype(int),
+                            "Net Profit": f["Net Profit"].map(inr), "Deployed": f["Deployed"].map(inr),
+                            "ROI %": f["ROI %"].map(lambda v: f"{pct(v)}%"),
+                        })
+
+                    bcol, wcol = st.columns(2)
+                    with bcol:
+                        st.markdown("🟢 **Best 5**")
+                        plain_table(_roi_view(best5), key="tbl_best5_roi", full_height=True)
+                    with wcol:
+                        st.markdown("🔴 **Worst 5**")
+                        plain_table(_roi_view(worst5), key="tbl_worst5_roi", full_height=True)
+                    st.caption("ROI % = the stock's net profit ÷ the amount deployed in its trades × 100 "
+                               "(margin × lots for F&O when recorded, otherwise Qty × Buy price). Settled trades "
+                               "in the selected year(s)/category; charge entries left out.")
 
             if st.radio("Trade log", ["Hide", "Show"], horizontal=True, key="radio_tradelog") == "Show":
                 log = stock_month_filter(trades.copy(), key="rep_tradelog_filter")
@@ -429,8 +535,10 @@ with trading_tab:
                 with tab_deliv:
                     _sub = trades[_types == "Equity Delivery"].copy()
                     if not _sub.empty:
-                        _plv = pd.to_numeric(_sub.get("pl"), errors="coerce")
-                        _gpv = pd.to_numeric(_sub.get("gross_profit"), errors="coerce")
+                        _nan = pd.Series(float("nan"), index=_sub.index)
+                        _plv = pd.to_numeric(_sub["pl"], errors="coerce") if "pl" in _sub.columns else _nan
+                        _gpv = (pd.to_numeric(_sub["gross_profit"], errors="coerce")
+                                if "gross_profit" in _sub.columns else _nan)
                         _sub["_deliv_profit"] = _plv.where(_plv.notna(), _gpv)
                     _stock_pivot(_sub, "_deliv_profit", "Sum of Profit/Loss (₹)", "tbl_pivot_delivery")
 
@@ -531,22 +639,42 @@ with monthly_tab:
                                 placeholder="All months", help="Pick one or more years to keep the monthly table short.")
         msel = summary[period_label(summary["month"], basis).isin(m_pick).values] if m_pick else summary
         mk = kpis(msel, trades[period_label(trades["month"], basis).isin(m_pick).values] if m_pick else trades) if not msel.empty else {}
-        left, right = st.columns(2)
-        with left:
-            st.plotly_chart(bar_signed(msel["Month"], msel["Net Profit"], "Net profit by month", text=msel["Net Profit"].map(inr)),
-                            width="stretch", key="monthly_profit_chart")
-        with right:
-            roi = msel.dropna(subset=["Monthly ROI"])
-            fig = go.Figure(go.Scatter(x=roi["Month"], y=roi["Monthly ROI"], mode="lines+markers",
-                                       line=dict(color=BLUE, width=2), hovertemplate="%{x}<br>ROI %{y:.2f}%<extra></extra>"))
-            fig.update_layout(title="Monthly ROI (%)", yaxis_title="%", margin=MARGIN, height=360)
-            if roi.empty:
-                fig.add_annotation(text="Enter capital on the Trading Book screen to see ROI", showarrow=False)
-            st.plotly_chart(fig, width="stretch", key="monthly_roi_chart")
+        if mk:
+            k1, k2, k3, k4, k5 = st.columns(5)
+            k1.metric("Net profit", inr(mk["net_profit"], prefix="₹"),
+                      help="Net profit of the months shown (same basis as the Yearly Trading Performance tab).")
+            k2.metric("Avg monthly ROI", f"{pct(mk['avg_roi'])}%" if mk.get("avg_roi") is not None else "—",
+                      delta=(f"CAGR {pct(mk['cagr'])}%" if mk.get("cagr") is not None else None), delta_color="off")
+            k3.metric("Win rate", f"{pct(mk['win_rate'], 1)}%" if mk.get("win_rate") is not None else "—")
+            k4.metric("Best month", mk["best_month"][0], inr(mk["best_month"][1]))
+            k5.metric("Worst month", mk["worst_month"][0], inr(mk["worst_month"][1]))
+        mfig = go.Figure()
+        mfig.add_bar(name="Net profit (₹)", x=msel["Month"].astype(str), y=msel["Net Profit"],
+                     marker_color=[GREEN if v >= 0 else RED for v in msel["Net Profit"]],
+                     text=msel["Net Profit"].map(inr), textposition="outside",
+                     hovertemplate="%{x}<br>₹%{y:,.0f}<extra></extra>")
+        mfig.add_scatter(name="Monthly ROI (%)", x=msel["Month"].astype(str), y=msel["Monthly ROI"], yaxis="y2",
+                         mode="lines+markers+text", text=msel["Monthly ROI"].map(lambda v: pct(v, 1) if pd.notna(v) else ""),
+                         textposition="top center", line=dict(color=BLUE, width=2),
+                         hovertemplate="%{x}<br>ROI %{y:.2f}%<extra></extra>")
+        mfig.update_layout(title="Net profit and ROI by month", margin=MARGIN, height=400,
+                           xaxis=dict(type="category"), yaxis=dict(title="₹"),
+                           yaxis2=dict(title="%", overlaying="y", side="right", showgrid=False),
+                           legend=dict(orientation="h", y=-0.2))
+        if msel["Monthly ROI"].isna().all():
+            mfig.add_annotation(text="Enter capital on the Trading Book screen to see ROI", showarrow=False,
+                                xref="paper", yref="paper", x=0.5, y=1.05)
+        st.plotly_chart(mfig, width="stretch", key="monthly_profit_chart")
         if st.toggle(f"Show the monthly table ({len(msel)} months)", key="tgl_monthly"):
             monthly_table = monthly_table_frame(msel, mk)
             plain_table(monthly_table, key="tbl_monthly")
-            st.caption("Grand Total: capital is the average of the months; profit, brokerage and trades are sums; ROI is the sum of monthly ROI.")
+            st.caption("Grand Total: capital is the average of the months; profit, brokerage and trades are sums; "
+                       "Monthly ROI is the **average** of the months' ROI.")
+        _msub = (trades[period_label(trades["month"], basis).isin(m_pick).values] if m_pick else trades)
+        _mord = [pd.Timestamp(m).strftime("%b-%y") for m in sorted(_msub["month"].dropna().unique())] \
+            if not _msub.empty else []
+        intraday_delivery_section(_msub, _msub["month"].dt.strftime("%b-%y") if not _msub.empty else pd.Series(dtype=str),
+                                  "Month", "tbl_intra_deliv_monthly", order=_mord)
         if st.toggle("Show the monthly trades", key="tgl_monthly_trades"):
             mtr = (trades[period_label(trades["month"], basis).isin(m_pick).values] if m_pick else trades).copy()
             if mtr.empty:

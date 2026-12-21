@@ -303,7 +303,45 @@ if entries is not None and not entries.empty:
     total = float(entries.loc[entries["side"] != "sell", "cost"].sum()) if "side" in entries else float(entries["cost"].sum())
     with st.expander(f"Entries saved for {owner} ({n_buys:,} buys"
                      + (f", {n_sells:,} sells" if n_sells else "") + f", {inr(total, prefix='₹')} purchased)",
-                     expanded=(mode in ("Add entries manually", "Record a sale"))):
+                     expanded=True):
+        # (7) Export everything saved for this owner to one Excel workbook
+        _ex_rem, _ex_sales = match_sales(entries, with_lineage=True, method=sale_method)
+
+        def _entries_export_bytes() -> bytes:
+            from core.metrics import to_excel_bytes
+            nice = {"month": "Bought / Month", "sector": "Sector", "stock": "Stock", "qty": "Qty",
+                    "buy": "Buy price", "cost": "Cost", "charges": "Charges", "gift": "Gift",
+                    "side": "Side", "sale_date": "Sale date", "price": "Sale price", "sale_value": "Sale value",
+                    "profit": "Profit", "roi": "ROI %", "sold_qty": "Sold qty", "sold_cost": "Sold cost",
+                    "lot_ref": "Lot", "first_buy": "First bought"}
+
+            def tidy(df: pd.DataFrame) -> pd.DataFrame:
+                out = df.drop(columns=[c for c in ("src_index", "_store_idx") if c in df.columns]).copy()
+                for c in out.columns:
+                    if pd.api.types.is_datetime64_any_dtype(out[c]):
+                        out[c] = out[c].dt.date
+                return out.rename(columns={c: nice.get(c, c) for c in out.columns})
+
+            buys = entries[entries["side"] != "sell"] if "side" in entries.columns else entries
+            sells = entries[entries["side"] == "sell"] if "side" in entries.columns else entries.iloc[0:0]
+            sheets = {"All entries": tidy(buys.sort_values(["stock", "month"], na_position="last"))}
+            if not sells.empty:
+                sheets["Sale entries"] = tidy(sells.sort_values(["stock", "month"], na_position="last"))
+            if _ex_sales is not None and not _ex_sales.empty:
+                sheets["Sales booked"] = tidy(_ex_sales)
+            if _ex_rem is not None and not _ex_rem.empty:
+                sheets["Remaining holdings"] = tidy(_ex_rem.sort_values(["stock", "month"], na_position="last"))
+            gifts = state.get_meta().get("gifts_out", [])
+            if gifts:
+                sheets["Gifts given"] = pd.DataFrame(gifts)
+            return to_excel_bytes(sheets)
+
+        st.download_button("Download entries (Excel)", data=_entries_export_bytes(),
+                           file_name=f"investment_entries_{state.current_user()}_{dt.date.today():%Y-%m-%d}.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           key="pf_entries_export",
+                           help="All purchases, sale entries, sales booked (with profit), remaining holdings "
+                                "and gifts given — one sheet each.")
         view_mode = st.radio("View", ["All entries (editable)", "Remaining holdings (after sales)"],
                              horizontal=True, key="pf_entries_view", label_visibility="collapsed")
         if view_mode.startswith("Remaining"):
@@ -492,8 +530,12 @@ if entries is not None and not entries.empty:
             _gt_cost = (pd.to_numeric(grid.get("qty"), errors="coerce").fillna(0)
                         * pd.to_numeric(grid.get("buy"), errors="coerce").fillna(0)).sum()
             _gt_gift = pd.to_numeric(grid.get("gift"), errors="coerce").fillna(0).sum() if "gift" in grid else 0.0
+            _gt_avg_txt = ""
+            if stock_filter != "All stocks" and _gt_qty:
+                _gt_avg_txt = f" · Avg buy rate {inr(_gt_cost / _gt_qty, 2, prefix='₹')}"
             st.markdown(f"**Grand Total**{'' if stock_filter == 'All stocks' else f' ({stock_filter})'} — "
                         f"{len(grid):,} lot(s) · Qty {_gt_qty:,.0f} · Cost {inr(_gt_cost, prefix='₹')}"
+                        + _gt_avg_txt
                         + (f" · Gift {inr(_gt_gift, prefix='₹')}" if _gt_gift else ""))
             r0, r1, r2 = st.columns([1, 1, 2])
             if r0.button("Save changes", type="primary", key="portfolio_save_edits"):

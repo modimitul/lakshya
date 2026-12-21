@@ -178,6 +178,22 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.17
+
+- **Trading Monthly performance → monthly table**: the Grand Total's Monthly ROI is now the **average**
+  of the months (capital stays an average; profit, brokerage and trades stay sums).
+- **Trading Monthly performance** shows net profit the same way as the yearly tab: a KPI strip
+  (Net profit, Avg monthly ROI, Win rate, Best/Worst month) and one "Net profit and ROI by month" chart.
+- **Yearly Trading Performance → Breakdown** lists **every** stock/type (not only the top 12) inside a
+  collapsible section, with **Top 5 best and worst return stocks (ROI %)** beneath it.
+- **Intraday vs Delivery profit** section on both the yearly tab (by year) and the monthly tab (by month).
+- **Investment Book → Entries saved** stays open, shows **Avg buy rate** in the Grand Total once a stock is
+  picked in the filter, and has **Download entries (Excel)** (all purchases, sale entries, sales booked,
+  remaining holdings and gifts given).
+- **Backups**: `deploy/backup-lakshya.sh` makes a dated archive of the database and its key
+  (`~/lakshya-backups`, newest 30 kept). Restore = stop the service, extract into `~/lakshya/data`, start.
+- Fix: the Delivery profit-by-stock table no longer fails for trade books without a Profit/Loss column.
+
 ## What's new in v3.16
 
 - **Cash Management → Monthly capital deployed, net profit booked and withdrawn** reworked:
@@ -344,6 +360,16 @@ pytest -q
   the admin's Family dashboards get the same two pies family-wide.
 - Navigation: Benchmarks sits right after Home, and the sidebar is split into
   Overview / Books / Reports / Settings sections.
+
+## Backup and restore
+
+```
+bash ~/lakshya/deploy/backup-lakshya.sh                      # backup now -> ~/lakshya-backups
+(crontab -l 2>/dev/null; echo "30 2 * * * bash $HOME/lakshya/deploy/backup-lakshya.sh >/dev/null 2>&1") | crontab -   # daily 2:30 am
+scp ubuntu@<ip>:~/lakshya-backups/*.tgz .                     # copy backups to your own computer
+```
+Restore: `sudo systemctl stop lakshya && tar xzf lakshya-backup-<date>.tgz -C ~/lakshya/data && sudo systemctl start lakshya`.
+Both `lakshya.db` and `.secret.key` are needed — the key is the only way to read the data.
 
 ## Deploy
 
