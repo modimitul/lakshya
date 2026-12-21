@@ -178,6 +178,16 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.18
+
+- **Options strategies deployed** — a table on Dashboard Reports, before Breakdown on the yearly tab and
+  on the monthly tab: one row per option strategy with trades, win rate, consolidated net profit, amount
+  deployed and ROI %, plus a pinned Grand Total. Futures, equity and charge entries are left out.
+- **Learnings** — a new sidebar section below Reports. It starts with the options strategy tier table
+  (Tier · Strategies · Why · Fit for you) and the "what this means for your book" lessons. Add a new
+  learning with the form, edit or delete any row in the edit grids, search across everything, and
+  download it all to Excel. Kept per user.
+
 ## What's new in v3.17
 
 - **Trading Monthly performance → monthly table**: the Grand Total's Monthly ROI is now the **average**

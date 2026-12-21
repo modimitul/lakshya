@@ -78,6 +78,66 @@ def stock_roi_table(trades: pd.DataFrame) -> pd.DataFrame:
     return out.reset_index().rename(columns={"stock": "Stock"})
 
 
+def strategy_table(trades: pd.DataFrame) -> pd.DataFrame:
+    """Every options strategy deployed (settled trades, futures/equity/debt/charges excluded):
+    trades, win rate, consolidated net profit, amount deployed and ROI % (net profit ÷ deployed × 100;
+    deployed = margin × lots when recorded, else cost value, else Qty × Buy)."""
+    cols = ["Strategy", "Bias", "Trades", "Win rate", "Net Profit", "Deployed", "ROI %"]
+    if trades is None or trades.empty or "type" not in trades.columns:
+        return pd.DataFrame(columns=cols)
+    t = settled_only(trades)
+    if t.empty:
+        return pd.DataFrame(columns=cols)
+    t = t[~charge_mask(t)].copy()
+    t["_strat"] = t["type"].map(canonical).fillna("").astype(str)
+    t = t[(t["_strat"] != "") & ~t["_strat"].isin(NON_OPTION_TYPES)]
+    if t.empty:
+        return pd.DataFrame(columns=cols)
+    num = lambda c: pd.to_numeric(t[c], errors="coerce") if c in t.columns else pd.Series(float("nan"), index=t.index)  # noqa: E731
+    dep = num("inv_amount").where(num("inv_amount") > 0)
+    dep = dep.fillna(num("cost_value").where(num("cost_value") > 0)).fillna(num("qty").abs() * num("buy").abs())
+    t["_dep"] = dep.fillna(0.0)
+    t["_gp"] = num("gross_profit").fillna(0.0)
+    g = t.groupby("_strat")
+    from core.strategies import bias as _bias
+    out = pd.DataFrame({
+        "Trades": g.size(),
+        "Win rate": g["_gp"].apply(lambda v: float((v > 0).mean() * 100) if len(v) else float("nan")),
+        "Net Profit": g["_gp"].sum(),
+        "Deployed": g["_dep"].sum(),
+    })
+    out["ROI %"] = out["Net Profit"] / out["Deployed"].where(out["Deployed"] > 0) * 100
+    out = out.reset_index().rename(columns={"_strat": "Strategy"})
+    out.insert(1, "Bias", out["Strategy"].map(_bias))
+    return out.sort_values("Net Profit", ascending=False).reset_index(drop=True)[cols]
+
+
+def strategy_section(sub: pd.DataFrame, key: str, scope: str) -> None:
+    """Options strategies deployed, consolidated net profit and ROI, with a pinned Grand Total."""
+    st.subheader("Options strategies deployed")
+    tbl = strategy_table(sub)
+    if tbl.empty:
+        st.info(f"No settled options-strategy trades {scope}.")
+        return
+    tot_np, tot_dep = float(tbl["Net Profit"].sum()), float(tbl["Deployed"].sum())
+    wins = (tbl["Win rate"].fillna(0) * tbl["Trades"] / 100).sum()
+    shown = pd.DataFrame({
+        "Strategy": tbl["Strategy"], "Bias": tbl["Bias"].fillna(""), "Trades": tbl["Trades"].astype(int),
+        "Win rate %": tbl["Win rate"].map(lambda v: pct(v, 1) if pd.notna(v) else "—"),
+        "Net Profit": tbl["Net Profit"].map(inr), "Deployed": tbl["Deployed"].map(inr),
+        "ROI %": tbl["ROI %"].map(lambda v: f"{pct(v)}%" if pd.notna(v) else "—"),
+    })
+    total = {"Strategy": "Grand Total", "Bias": "", "Trades": int(tbl["Trades"].sum()),
+             "Win rate %": pct(wins / tbl["Trades"].sum() * 100, 1) if tbl["Trades"].sum() else "—",
+             "Net Profit": inr(tot_np), "Deployed": inr(tot_dep),
+             "ROI %": f"{pct(tot_np / tot_dep * 100)}%" if tot_dep > 0 else "—"}
+    plain_table(pd.concat([shown, pd.DataFrame([total])], ignore_index=True), key=key,
+                full_height=len(shown) <= 25)
+    st.caption(f"Settled option-strategy trades {scope}, one row per strategy, best net profit first. "
+               "ROI % = net profit ÷ amount deployed × 100 (margin × lots when recorded in the Trading Book, "
+               "otherwise Qty × Buy price). Futures, equity and charge entries are not in this table.")
+
+
 def intraday_delivery_section(sub: pd.DataFrame, labels: pd.Series, label_name: str, key: str,
                               order: list | None = None) -> None:
     """Intraday vs Delivery profit, grouped by year or month (labels aligned to sub's index).
@@ -370,6 +430,9 @@ with trading_tab:
                            "Benchmark months are maintained on the Benchmarks screen.")
 
             # ------------------------------------------------------ breakdown (chart, then table)
+            strategy_section(trades, "tbl_strategies_yearly",
+                             "in the selected year(s)" if year_pick else "across all years")
+
             dimensions = [c for c in ("stock", "type") if c in trades]
             if dimensions:
                 st.subheader("Breakdown")
@@ -673,6 +736,7 @@ with monthly_tab:
         _msub = (trades[period_label(trades["month"], basis).isin(m_pick).values] if m_pick else trades)
         _mord = [pd.Timestamp(m).strftime("%b-%y") for m in sorted(_msub["month"].dropna().unique())] \
             if not _msub.empty else []
+        strategy_section(_msub, "tbl_strategies_monthly", "in the months shown")
         intraday_delivery_section(_msub, _msub["month"].dt.strftime("%b-%y") if not _msub.empty else pd.Series(dtype=str),
                                   "Month", "tbl_intra_deliv_monthly", order=_mord)
         if st.toggle("Show the monthly trades", key="tgl_monthly_trades"):

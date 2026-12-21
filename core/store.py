@@ -29,7 +29,7 @@ from sqlalchemy.engine import Engine
 DEFAULT_USERS = [{"slug": "owner", "name": "Owner"}]
 
 FRAME_TABLES = ("trades", "excluded", "capital", "benchmarks", "portfolio", "benchmark_monthly", "sips", "stocks",
-                "cash_flows", "cash_monthly")
+                "cash_flows", "cash_monthly", "learnings", "learning_notes")
 
 # Type restoration on read: SQLite is loosely typed, so we re-type by column name.
 DATE_COLUMNS = {
@@ -43,6 +43,8 @@ DATE_COLUMNS = {
     "stocks": [],
     "cash_flows": [],
     "cash_monthly": [],
+    "learnings": [],
+    "learning_notes": ["date"],
 }
 STRING_COLUMNS = ("stock", "type", "sector", "Month", "period_label", "source_sheet", "entry_kind", "strike_label", "fund")
 

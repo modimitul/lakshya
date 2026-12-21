@@ -1710,3 +1710,83 @@ def test_v317_investment_book_open_avg_rate_and_export():
     # (7) export button produces a workbook with the entries
     btn = next(b for b in at.get("download_button") if b.proto.label == "Download entries (Excel)")
     assert btn is not None
+
+
+# ---------------------------------------------------------------------- v3.18
+def test_v318_options_strategy_table_on_both_tabs():
+    import pandas as pd
+
+    from core import store
+
+    store.save_frame("owner", "trades", pd.DataFrame({
+        "month": pd.to_datetime(["2025-01-01", "2025-01-01", "2025-02-01", "2025-02-01", "2025-02-01"]),
+        "stock": ["NIFTY", "NIFTY", "BANKNIFTY", "INFY", "NIFTY"],
+        "type": ["Bull Put Spread", "Bull Put Spread", "Iron Condor", "Equity Intraday", "FUTURE Long"],
+        "qty": [75, 75, 30, 10, 75], "buy": [20.0, 25.0, 50.0, 1000.0, 22000.0],
+        "sell": [40.0, 15.0, 30.0, 1010.0, 22100.0],
+        "buy_date": pd.to_datetime(["2025-01-09", "2025-01-16", "2025-02-13", "2025-02-05", "2025-02-03"]),
+        "sale_date": pd.to_datetime(["2025-01-02", "2025-01-09", "2025-02-06", "2025-02-05", "2025-02-20"]),
+        "margin": [50000.0, 50000.0, 100000.0, float("nan"), float("nan")],
+        "lot": [1, 1, 1, float("nan"), float("nan")],
+        "inv_amount": [50000.0, 50000.0, 100000.0, float("nan"), float("nan")],
+        "brokerage": [0.0] * 5,
+        "gross_profit": [1500.0, -750.0, -600.0, 100.0, 7500.0],
+    }))
+    at = app("screens/reports.py")
+    assert not at.exception, [e.value for e in at.exception]
+    vals = [f.value for f in at.dataframe]
+    bodies = [v for v in vals if "Strategy" in v.columns and len(v) == 2]
+    assert len(bodies) >= 2                                    # yearly tab + monthly tab
+    body = bodies[0].set_index("Strategy")
+    assert set(body.index) == {"Bull Put Spread", "Iron Condor"}          # futures & equity left out
+    assert body.loc["Bull Put Spread", "Net Profit"] == "750" and body.loc["Bull Put Spread", "ROI %"] == "0.75%"
+    assert body.loc["Iron Condor", "ROI %"] == "-0.60%"
+    tot = next(v for v in vals if "Strategy" in v.columns and len(v) == 1 and v.iloc[0, 0] == "Grand Total")
+    from core.formatting import pct
+    assert tot["Net Profit"].iloc[0] == "150" and tot["ROI %"].iloc[0] == f"{pct(150 / 200000 * 100)}%"
+    # sits before Breakdown on the yearly tab
+    heads = [h.value for h in at.subheader]
+    assert heads.index("Options strategies deployed") < heads.index("Breakdown")
+
+
+def test_v318_learnings_page_seed_add_edit():
+    import datetime as dt
+
+    from core import store
+
+    at = app("screens/learnings.py")
+    assert not at.exception, [e.value for e in at.exception]
+    tiers = store.load_frame("owner", "learnings")
+    assert len(tiers) == 8 and tiers["tier"].iloc[0].startswith("1. Positive expectancy")
+    assert "Bull Put Spread" in tiers["strategies"].iloc[0]
+    notes = store.load_frame("owner", "learning_notes")
+    assert len(notes) == 6 and "half size" in " ".join(notes["lesson"])
+    md = " ".join(m.value for m in at.markdown)
+    assert "Fit for you" in md and "Your Divi's log is the evidence" in md
+
+    # add a learning through the form -> newest first
+    at.text_input(key="learn_new_topic").set_value("Expiry day")
+    at.text_area(key="learn_new_lesson").set_value("No new shorts after 2 pm on expiry day.")
+    at.date_input(key="learn_new_date").set_value(dt.date(2027, 1, 5))
+    next(b for b in at.button if "Add learning" in str(b.label)).click()
+    at.run()
+    assert not at.exception
+    notes = store.load_frame("owner", "learning_notes")
+    assert len(notes) == 7 and notes["topic"].iloc[0] == "Expiry day"
+
+    # add a tier row in the grid, delete another
+    ed = next(e for e in at.get("data_editor") if "strategies" in e.value.columns)
+    at.session_state[ed.key] = {"edited_rows": {}, "deleted_rows": [7],
+                                "added_rows": [{"tier": "7. Event trades", "strategies": "Long Straddle pre-results",
+                                                "why": "Only around results", "fit": "Small size only"}]}
+    next(b for b in at.button if b.key == "learn_tiers_save").click()
+    at.run()
+    tiers = store.load_frame("owner", "learnings")
+    assert len(tiers) == 8 and tiers["tier"].iloc[-1] == "7. Event trades"
+    assert "Avoid outright" not in list(tiers["tier"])
+
+    # search narrows the read view
+    at.text_input(key="learn_search").set_value("event")
+    at.run()
+    md = " ".join(m.value for m in at.markdown)
+    assert "7. Event trades" in md and "Short Strangle" not in md

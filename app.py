@@ -175,6 +175,7 @@ greeks = st.Page("screens/greeks.py", title="Options Greeks", icon=":material/fu
 trading = st.Page("screens/trading_input.py", title="Trading Book", icon=":material/upload_file:")
 portfolio = st.Page("screens/portfolio_input.py", title="Investment Book", icon=":material/account_balance:")
 cash = st.Page("screens/cash.py", title="Cash Management", icon=":material/payments:")
+learnings = st.Page("screens/learnings.py", title="Learnings", icon=":material/school:")
 benchmarks = st.Page("screens/benchmarks.py", title="Benchmarks", icon=":material/show_chart:")
 reports = st.Page("screens/reports.py", title="Dashboard Reports", icon=":material/bar_chart:")
 stocks_page = st.Page("screens/stocks.py", title="Stocks Management", icon=":material/format_list_bulleted:")
@@ -185,5 +186,6 @@ st.navigation({
     "Overview": [home, benchmarks, greeks, guide],
     "Books": [trading, portfolio, cash],
     "Reports": [reports],
+    "Learnings": [learnings],
     "Settings": [stocks_page, users_page],
 }).run()
