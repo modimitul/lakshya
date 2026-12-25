@@ -894,21 +894,22 @@ def render_holdings(view: pd.DataFrame, heading: str, key: str, market: pd.DataF
             "Avg buy price": eb["Buy"].map(lambda v: inr(v, 2) if pd.notna(v) else "—"),
             "CMP": [(inr(c, 2) + ("" if live else "*")) if pd.notna(c) else "" for c, live in zip(eb["CMP"], eb["_live"])],
             "Cost": eb["Cost"].map(inr), "% Investment": eb["% Investment"].map(pct),
+            "Suggestion": eb["Suggestion"], "Why": eb["Why"],
             "Days held": eb["Days held"].map(lambda v: f"{int(round(v)):,}" if pd.notna(v) else ""),
             "% annual return": eb["% annual return"].map(lambda v: f"{v:.2f}%" if pd.notna(v) else "—"),
             "200 DMA status": eb["200 DMA status"], "Next results": eb["Next results"],
-            "Suggestion": eb["Suggestion"], "Why": eb["Why"],
             "Gift": eb["Gift"].map(lambda v: inr(v) if v else ""),
         })
         total_row = pd.DataFrame([{"Stock": "Grand Total", "Sector": "", "Qty": "", "Avg buy price": "",
                                    "CMP": inr(value_all) + " value" if value_all else "",
                                    "Cost": inr(shown_total),
                                    "% Investment": pct(shown_total / total * 100) if total else "100.00",
+                                   "Suggestion": " · ".join(f"{k} {v}" for k, v in eb["Suggestion"].value_counts().items()),
+                                   "Why": "",
                                    "Days held": f"{int(round(w_days)):,}" if pd.notna(w_days) else "",
                                    "% annual return": f"{tot_ann:.2f}%" if pd.notna(tot_ann) else "—",
                                    "200 DMA status": "", "Next results": "",
-                                   "Suggestion": " · ".join(f"{k} {v}" for k, v in eb["Suggestion"].value_counts().items()),
-                                   "Why": "", "Gift": inr(shown_gifts) if shown_gifts else ""}])
+                                   "Gift": inr(shown_gifts) if shown_gifts else ""}])
         shown = pd.concat([shown, total_row], ignore_index=True)
         plain_table(shown, key=f"tbl_{key}_holdings")
         cmp_t = pd.to_datetime(market["cmp_time"], errors="coerce").max() if "cmp_time" in market else pd.NaT

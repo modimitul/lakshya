@@ -1369,3 +1369,70 @@ def test_v323_stock_list_fno_column():
     from core.parse import clean_stock_list
     df, errs, _ = clean_stock_list(pd.DataFrame({"Stock Name": ["TCS", "NEOGEN"], "F&O": ["Yes", "No"]}))
     assert not errs and list(df["fno"]) == [True, False]
+
+
+# ------------------------------------------------------------------ v3.24 ----
+def test_v324_black_scholes_and_strikes():
+    import numpy as np
+
+    from core.option_scan import bs_price, round_strike, strike_step
+    S, K, t, s = 100.0, 95.0, 20 / 252, 0.25
+    c, p = float(bs_price(S, K, t, s, "call")), float(bs_price(S, K, t, s, "put"))
+    assert abs(c - p - (S - K * np.exp(-0.065 * t))) < 1e-9                   # put-call parity
+    assert float(bs_price(100, 95, 0, 0.25, "put")) == 0.0 and float(bs_price(90, 95, 0, 0.25, "put")) == 5.0
+    assert strike_step(1350) == 20 and strike_step(24000, index=True) == 50
+    assert round_strike(1287, 1350, "put") == 1280 and round_strike(1413, 1350, "call") == 1420
+
+
+def _gbm(mu, sig, n=500, seed=1):
+    import numpy as np
+    rng = np.random.default_rng(seed)
+    r = rng.normal(mu / 252 - 0.5 * sig ** 2 / 252, sig / np.sqrt(252), n)
+    return pd.Series(100 * np.exp(np.cumsum(r)), index=pd.bdate_range(end="2026-12-24", periods=n))
+
+
+def test_v324_backtest_win_rates_and_vol_premium():
+    import numpy as np
+
+    from core.option_scan import backtest
+    runs = [backtest(_gbm(0.10, 0.28, seed=k), "put", 0.90, 20, 0.5, 2.0, trend_filter=False, iv_premium=0.10)
+            for k in range(12)]
+    expiry = np.mean([r["expiry_win_rate"] for r in runs])
+    with_stop = np.mean([r["win_rate"] for r in runs])
+    assert 85 <= expiry <= 95                     # the 90% strike expires worthless about 90% of the time
+    assert with_stop < expiry                     # the 2x stop is hit on ordinary moves
+    fair = np.mean([backtest(_gbm(0.10, 0.28, seed=k), "put", 0.90, 20, 0.5, 2.0, trend_filter=False,
+                             iv_premium=0.0)["expectancy_pct_prem"] for k in range(12)])
+    rich = np.mean([r["expectancy_pct_prem"] for r in runs])
+    assert rich > fair                            # sellers are paid by the volatility premium
+    assert backtest(_gbm(0.1, 0.2, n=150), "put")["trades"] == 0               # too little history
+
+
+def test_v324_scan_stock_rules():
+    import datetime as dt
+
+    from core import dma
+    from core.option_scan import scan_stock
+    up = _gbm(0.35, 0.22, seed=3)
+    row = {"state": dma.STATE_BEST, "dma200": float(up.rolling(200).mean().iloc[-1]), "next_results": pd.NaT}
+    r = scan_stock("TCS", up, row, large_cap=True, index=False, iv_premium=0.15, today=dt.date(2026, 12, 25))
+    assert r["side"] == "put" and r["strike"] < r["spot"] and r["premium_stop"] == round(r["premium"] * 2, 2)
+    assert r["spot_stop"] >= r["strike"]                                      # 200 DMA or strike, whichever first
+    if r["strategy"] != "Skip":
+        assert r["strategy"].startswith("Naked put") and r["edge"].startswith("✅")
+    mid = scan_stock("SRF", up, row, large_cap=False, index=False, iv_premium=0.15, today=dt.date(2026, 12, 25))
+    assert mid["strategy"] in ("Bull put spread", "Skip")
+    down = _gbm(-0.35, 0.25, seed=4)
+    rowd = {"state": dma.STATE_BELOW_FALLING, "dma200": float(down.rolling(200).mean().iloc[-1])}
+    d = scan_stock("PIIND", down, rowd, large_cap=True, index=False, iv_premium=0.15, today=dt.date(2026, 12, 25))
+    assert d["side"] == "call" and d["strategy"] in ("Bear call spread", "Skip")   # never a naked stock call
+    idx = scan_stock("NIFTY", down, rowd, large_cap=False, index=True, iv_premium=0.15, today=dt.date(2026, 12, 25))
+    assert idx["strategy"] in ("Naked call (far OTM, outside event weeks)", "Skip")
+    flat = scan_stock("X", up, {"state": dma.STATE_BELOW}, large_cap=True, index=False)
+    assert flat["strategy"] == "Skip" and "No clear trend" in flat["why"]
+    soon = dict(row, next_results=pd.Timestamp("2027-01-05"))
+    w = scan_stock("TCS", up, soon, large_cap=True, index=False, iv_premium=0.15, today=dt.date(2026, 12, 25))
+    assert w["strategy"] == "Skip" or (w["wait"] and w["edge"].startswith("⏳ Wait — results")
+                                       and w["strategy"].startswith("Naked put"))        # strategy still shown
+    ix = scan_stock("NIFTY", up, soon, large_cap=False, index=True, iv_premium=0.15, today=dt.date(2026, 12, 25))
+    assert not ix.get("wait") and "⏳" not in str(ix["edge"])                          # indices have no results

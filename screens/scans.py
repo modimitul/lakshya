@@ -21,6 +21,122 @@ for _msg in st.session_state.pop("investbook_flash", []):
     st.success(_msg)
 
 
+INDEX_NAMES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "NIFTY50", "NIFTYBANK"}
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _run_option_scan(stamp: str, history: pd.DataFrame, market: pd.DataFrame, names: tuple, large: tuple,
+                     indices: tuple, prob: float, horizon: int, decay: float, stop: float, ivp: float) -> pd.DataFrame:
+    from core import dma as _dma
+    from core.option_scan import scan_stock
+
+    mk = market.set_index("stock")
+    rows = []
+    for stk in names:
+        closes = _dma.closes_for(history, stk)
+        if closes.empty or stk not in mk.index:
+            continue
+        rows.append(scan_stock(stk, closes, mk.loc[stk].to_dict(), large_cap=stk in large, index=stk in indices,
+                               prob=prob, horizon=horizon, decay=decay, stop=stop, iv_premium=ivp))
+    return pd.DataFrame(rows)
+
+
+def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
+    """Probability-based option-selling scan, backtested on each F&O stock's own history."""
+    from core import dma as _dma
+
+    st.markdown("#### Option-selling scan — probability strikes, backtested on each stock")
+    st.caption("For each F&O stock: the side comes from the trend (puts above a non-falling 200 DMA, calls below a "
+               "falling one), the strike from a target probability of expiring worthless using the stock's 60-day "
+               "volatility, and the rule is replayed on the stock's own 2-year history with your profit target and "
+               "stop. **No rule wins 90–95% reliably once a stop is used** — the stop is hit on ordinary moves — so "
+               "both win rates are shown and **Edge** needs positive expectancy, not just a high win rate. Premiums "
+               "are model estimates (no NSE option prices on Yahoo); confirm the real premium and strike in your "
+               "broker before trading. Not advice.")
+    history = store.load_frame("_shared", "price_history")
+    if history is None or history.empty:
+        st.info("No price history yet — press **Fetch now** once (it is then kept up to date every evening).")
+        return
+    meta = state.get_meta()
+    c1, c2, c3, c4, c5 = st.columns(5)
+    prob = c1.selectbox("Chance of expiring worthless", [0.85, 0.90, 0.95], index=1, key="os_prob",
+                        format_func=lambda v: f"{int(v * 100)}%")
+    horizon = c2.number_input("Sessions to expiry", 10, 30, 20, 1, key="os_horizon",
+                              help="About 20 sessions = selling at the start of a monthly series.")
+    decay = c3.number_input("Book profit at (% decay)", 30, 90, int(meta.get("tb_target_decay", 50)), 5,
+                            key="os_decay") / 100.0
+    stop = c4.number_input("Stop at (× premium)", 1.5, 4.0, float(meta.get("tb_stop_multiple", 2.0)), 0.5,
+                           key="os_stop", format="%.1f")
+    ivp = c5.number_input("Implied vol above historical (%)", 0, 40, 10, 5, key="os_ivp",
+                          help="Option sellers are paid because implied volatility usually sits above realised "
+                               "volatility. 0% prices options at historical volatility (no edge by construction); "
+                               "check your broker's IV vs this stock's historical volatility to set it.") / 100.0
+    names = sorted(x for x in fno if x in set(history["stock"]))
+    if not names:
+        st.info("No F&O stock has price history yet. Tick **F&O** in Stocks Management (or trade it in the Trading "
+                "Book) and press **Fetch now**.")
+        return
+    big = _dma.large_caps(stock_list)
+    sl_idx = set()
+    if stock_list is not None and not stock_list.empty and "sector" in stock_list.columns:
+        sl_idx = {str(x).strip().upper() for x in stock_list.loc[
+            stock_list["sector"].astype(str).str.upper().str.contains("INDEX"), "stock"]}
+    indices = {n for n in names if n in INDEX_NAMES or n in sl_idx}
+    stamp = str(pd.to_datetime(market["updated_at"], errors="coerce").max())
+    with st.spinner("Backtesting the rule on each F&O stock…"):
+        res = _run_option_scan(stamp, history, market, tuple(names), tuple(sorted(big)), tuple(sorted(indices)),
+                               float(prob), int(horizon), float(decay), float(stop), float(ivp))
+    if res.empty:
+        st.info("Nothing to scan yet.")
+        return
+
+    def _m(v, d=2):
+        v = pd.to_numeric(v, errors="coerce")
+        return inr(v, d) if pd.notna(v) else ""
+
+    def _p(v, d=0):
+        v = pd.to_numeric(v, errors="coerce")
+        return f"{v:.{d}f}%" if pd.notna(v) else ""
+
+    trade = res[~res["strategy"].isin(["Skip"])].copy()
+    if not trade.empty:
+        trade["_wait"] = trade.get("wait", False)
+        trade["_wait"] = trade["_wait"].fillna(False).astype(bool)
+        trade = trade.sort_values(["_wait", "bt_expectancy_pct_prem"], ascending=[True, False])
+        view = pd.DataFrame({
+            "Stock": trade["stock"], "Strategy": trade["strategy"], "Edge": trade["edge"],
+            "Sell": trade["side"].map({"put": "Put", "call": "Call"}),
+            "Strike ≈": trade["strike"].map(lambda v: _m(v, 1)), "Spot": trade["spot"].map(_m),
+            "Model premium": trade["premium"].map(_m), "Chance OTM": trade["prob_otm"].map(lambda v: _p(v, 1)),
+            "Past trades": trade["bt_trades"].map(lambda v: f"{int(v)}"),
+            "Win % (stop)": trade["bt_win_rate"].map(_p), "Win % (to expiry)": trade["bt_expiry_win_rate"].map(_p),
+            "Avg win": trade["bt_avg_win"].map(_m), "Avg loss": trade["bt_avg_loss"].map(_m),
+            "Win/loss": trade["bt_win_loss"].map(lambda v: f"{v:.2f}" if pd.notna(v) and v != float("inf") else "—"),
+            "Expectancy": trade["bt_expectancy"].map(_m),
+            "Exp. % of premium": trade["bt_expectancy_pct_prem"].map(lambda v: _p(v, 0)),
+            "Spot stop": trade["spot_stop"].map(lambda v: _m(v, 0)), "Premium stop": trade["premium_stop"].map(_m),
+            "Book profit at": trade["target"].map(_m), "Trend": trade["state"],
+        })
+        plain_table(view, key="tbl_option_scan", full_height=len(view) <= 25)
+        st.caption("Per share. **Strike ≈** is rounded to a typical NSE strike interval — use the nearest listed "
+                   "strike at or beyond it. **Spot stop**: exit on a close beyond it (the 200 DMA or your strike, "
+                   "whichever comes first); **Premium stop**: buy back if the option reaches it; also close or roll "
+                   "if a new strike is listed beyond yours. **Book profit at**: buy back when the premium falls to "
+                   "this. **⏳ Wait** rows have results inside the expiry — trade them after results. Stocks at their 52-week high use a 95% strike. Spreads cap the tail; naked puts only on "
+                   "large caps at buy-list prices (your rules).")
+        for _, r in trade.iterrows():
+            st.caption(f"**{r['stock']}** — {r['why']}. {r.get('stop_text', '')}.")
+    else:
+        st.info("No F&O stock passes right now — every candidate either lacks a clear trend or lost money on its "
+                "own history with these settings. That is the scan doing its job.")
+    skipped = res[res["strategy"] == "Skip"]
+    if not skipped.empty:
+        with st.expander(f"Skipped F&O stocks ({len(skipped)}) and why"):
+            sv = pd.DataFrame({"Stock": skipped["stock"], "Trend": skipped["state"],
+                               "Why": skipped["why"], "Edge": skipped["edge"].fillna("")})
+            plain_table(sv, key="tbl_option_scan_skipped", full_height=len(sv) <= 25)
+
+
 def _candle_sections(held: pd.DataFrame, market: pd.DataFrame, stock_list) -> None:
     """Candle streaks and previous-day high/low breaks for Large caps in this portfolio."""
     from core import dma as _dma
@@ -160,6 +276,7 @@ def _dma_section() -> None:
     if not has_data:
         st.info("No 200 DMA data yet — press **Fetch now** (the server also fetches it every weekday evening).")
         return
+    _option_scan_section(market, stock_list, fno)
     _candle_sections(held, market, stock_list)
 
     def _num(v, d=2):

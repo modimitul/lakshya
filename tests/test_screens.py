@@ -2171,7 +2171,8 @@ def test_v323_reports_equity_book_columns_and_cmp(monkeypatch):
     cols = list(eq.columns)
     assert cols[:5] == ["Stock", "Sector", "Qty", "Avg buy price", "CMP"]
     i = cols.index
-    assert i("% Investment") < i("Days held") < i("% annual return") < i("200 DMA status") < i("Next results") < i("Suggestion")
+    assert i("% Investment") < i("Suggestion") < i("Why") < i("Days held") < i("% annual return") \
+        < i("200 DMA status") < i("Next results")                     # suggestion sits before Days held
     row = eq.set_index("Stock").loc["REDCO"]
     assert row["CMP"].endswith("*")                                   # evening close until prices are fetched
     assert row["Avg buy price"] == "100.00" and row["Suggestion"] in ("Hold", "Exit", "Buy")
@@ -2207,3 +2208,28 @@ def test_v323_stocks_management_fno_column(monkeypatch):
     at.run()
     saved = store.load_frame("_shared", "stocks").set_index("stock")
     assert bool(saved.at["TCS", "fno"]) and bool(saved.at["SRF", "fno"])
+
+
+# ---------------------------------------------------------------------- v3.24
+def test_v324_scans_option_selling_section(monkeypatch):
+    store = _v323_setup(monkeypatch)
+    at = app("screens/scans.py")
+    next(b for b in at.button if b.key == "dma_fetch_now").click()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    hist = store.load_frame("_shared", "price_history")
+    assert hist is not None and set(hist["stock"]) >= {"REDCO", "GREENCO", "MIDCO"}
+    md = " ".join(m.value for m in at.markdown)
+    assert "Option-selling scan" in md
+    cap = " ".join(c.value for c in at.caption)
+    assert "No rule wins 90–95% reliably" in cap
+    # only F&O names are scanned (REDCO is the one ticked), shown either as a candidate or as skipped with a reason
+    vals = [f.value for f in at.dataframe]
+    scanned = [v for v in vals if ("Strategy" in v.columns or "Why" in v.columns) and "Stock" in v.columns
+               and "REDCO" in set(v["Stock"])]
+    assert scanned
+    assert not any("GREENCO" in set(v["Stock"]) for v in scanned)            # not F&O
+    # settings re-run the scan without a new fetch
+    at.selectbox(key="os_prob").set_value(0.95)
+    at.run()
+    assert not at.exception

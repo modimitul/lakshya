@@ -16,7 +16,8 @@ import sys
 import pandas as pd
 
 from . import store
-from .dma import apply_to_entries, held_stocks, listed_tickers, normalise_market, refresh, watch_universe
+from .dma import (apply_to_entries, fno_stocks, held_stocks, histories_to_frame, listed_tickers, normalise_market,
+                  refresh, watch_universe)
 
 log = logging.getLogger("lakshya.dma")
 SHARED = "_shared"
@@ -32,7 +33,11 @@ def run(dry_run: bool = False, fetcher=None, pause: float = 0.6, results_fetcher
     held_set = {stk for h in held.values() for stk in h["stock"]}
     stock_list = store.load_frame(SHARED, "stocks")
     watch = set(watch_universe(stock_list)) if include_watchlist else set()
-    stocks = sorted(held_set | watch | {str(x).strip().upper() for x in (extra or [])})
+    # F&O underlyings (ticked in Stocks Management or traded as F&O) feed the option-selling scan
+    listed = set(stock_list["stock"].astype(str).str.strip().str.upper()) if stock_list is not None and \
+        not stock_list.empty and "stock" in stock_list.columns else set()
+    fno = fno_stocks(stock_list, [store.load_frame(s, "trades") for s in slugs]) & listed if include_watchlist else set()
+    stocks = sorted(held_set | watch | fno | {str(x).strip().upper() for x in (extra or [])})
     log.info("200 DMA refresh: %d owner(s), %d held + %d watch-list stock(s) = %d%s", len(slugs), len(held_set),
              len(watch - held_set), len(stocks), " [dry run]" if dry_run else "")
     market, summary = refresh(stocks, store.load_frame(SHARED, "market_dma"), fetcher=fetcher, pause=pause,
@@ -40,8 +45,12 @@ def run(dry_run: bool = False, fetcher=None, pause: float = 0.6, results_fetcher
                               searcher=searcher)
     summary["updated_lots"] = {}
     summary["tickers_filled"] = []
+    histories = summary.pop("histories", {})
     if not dry_run:
         store.save_frame(SHARED, "market_dma", market)
+        if histories:
+            store.save_frame(SHARED, "price_history",
+                             histories_to_frame(histories, store.load_frame(SHARED, "price_history")))
         summary["tickers_filled"] = fill_listed_tickers(stock_list, market)
     for slug, entries in portfolios.items():
         new_entries, n = apply_to_entries(entries, market)

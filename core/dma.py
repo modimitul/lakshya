@@ -22,6 +22,7 @@ import logging
 import time
 from typing import Callable
 
+import numpy as np
 import pandas as pd
 
 log = logging.getLogger("lakshya.dma")
@@ -400,7 +401,7 @@ def refresh(stocks: list[str], market: pd.DataFrame | None, fetcher: Fetcher | N
     {ok: [...], failed: {stock: reason}, skipped: [...]}. Rows for stocks not in `stocks` are kept."""
     mk = normalise_market(market).set_index("stock")
     now = now or dt.datetime.now()
-    summary: dict = {"ok": [], "failed": {}, "skipped": []}
+    summary: dict = {"ok": [], "failed": {}, "skipped": [], "histories": {}}
     for i, stock in enumerate(sorted({str(s).strip().upper() for s in stocks if str(s).strip()})):
         if stock not in mk.index:
             mk.loc[stock] = pd.Series({c: pd.NA for c in MARKET_COLUMNS if c != "stock"})
@@ -431,6 +432,7 @@ def refresh(stocks: list[str], market: pd.DataFrame | None, fetcher: Fetcher | N
         mk.at[stock, "symbol"] = used
         if len(closes.dropna()) > 0:
             # prices found: the ticker is right even if the history is too short for a 200 DMA
+            summary["histories"][stock] = data
             mk.at[stock, "symbol_source"] = "you" if by_user else src
             for k, v in compute_candles(data).items():
                 mk.at[stock, k] = v
@@ -509,6 +511,40 @@ def broken_table(held: pd.DataFrame, market: pd.DataFrame) -> pd.DataFrame:
     m["pl"] = m["value"] - m["cost"]
     m["pct_vs_dma"] = pd.to_numeric(m["pct_vs_dma"], errors="coerce")
     return m.sort_values("pct_vs_dma")[cols].reset_index(drop=True)
+
+
+HISTORY_COLUMNS = ["stock", "date", "open", "high", "low", "close"]
+
+
+def histories_to_frame(histories: dict, previous: pd.DataFrame | None = None) -> pd.DataFrame:
+    """{stock: OHLC frame or Close series} -> one long table; stocks not refreshed keep their rows."""
+    parts = []
+    for stock, data in histories.items():
+        if isinstance(data, pd.DataFrame) and "Close" in data.columns:
+            d = data
+        else:
+            d = pd.DataFrame({"Close": _closes(data)})
+        idx = pd.to_datetime(d.index)
+        idx = idx.tz_localize(None) if getattr(idx, "tz", None) is not None else idx
+        parts.append(pd.DataFrame({
+            "stock": stock, "date": idx.normalize(),
+            "open": pd.to_numeric(d.get("Open"), errors="coerce") if "Open" in d else np.nan,
+            "high": pd.to_numeric(d.get("High"), errors="coerce") if "High" in d else np.nan,
+            "low": pd.to_numeric(d.get("Low"), errors="coerce") if "Low" in d else np.nan,
+            "close": pd.to_numeric(d["Close"], errors="coerce"),
+        }).reset_index(drop=True))
+    fresh = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=HISTORY_COLUMNS)
+    if previous is not None and not previous.empty:
+        keep = previous[~previous["stock"].isin(list(histories))]
+        fresh = pd.concat([keep, fresh], ignore_index=True)
+    return fresh[HISTORY_COLUMNS]
+
+
+def closes_for(history: pd.DataFrame | None, stock: str) -> pd.Series:
+    if history is None or history.empty:
+        return pd.Series(dtype=float)
+    h = history[history["stock"] == stock].sort_values("date")
+    return pd.Series(h["close"].to_numpy(dtype=float), index=pd.to_datetime(h["date"]))
 
 
 def listed_tickers(stocks_list: pd.DataFrame | None) -> dict[str, str]:
@@ -651,7 +687,7 @@ def scan_table(stocks: list[str], market: pd.DataFrame, held: pd.DataFrame | Non
     return mk.reset_index(drop=True)
 
 
-__all__ = ["NOT_FNO", "fno_stocks", "large_caps", "fetch_cmp", "suggestion", "compute_candles",
+__all__ = ["histories_to_frame", "closes_for", "HISTORY_COLUMNS", "NOT_FNO", "fno_stocks", "large_caps", "fetch_cmp", "suggestion", "compute_candles",
            "yf_quote_fetcher", "WINDOW", "MARKET_COLUMNS", "STATE_BEST", "STATE_RECLAIM", "STATE_ADVICE", "stock_state", "put_ready",
            "watch_universe", "scan_table", "yf_results_date", "resolve_closes", "listed_tickers", "default_symbol", "compute_dma", "fetch_closes", "yf_fetcher",
            "held_stocks", "normalise_market", "refresh", "apply_to_entries", "broken_table"]

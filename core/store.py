@@ -30,7 +30,7 @@ DEFAULT_USERS = [{"slug": "owner", "name": "Owner"}]
 
 FRAME_TABLES = ("trades", "excluded", "capital", "benchmarks", "portfolio", "benchmark_monthly", "sips", "stocks",
                 "cash_flows", "cash_monthly", "learnings", "learning_notes", "learning_rules",
-                "learning_examples", "learning_checklist", "market_dma", "learning_states")
+                "learning_examples", "learning_checklist", "market_dma", "learning_states", "price_history")
 
 # Type restoration on read: SQLite is loosely typed, so we re-type by column name.
 DATE_COLUMNS = {
@@ -51,6 +51,7 @@ DATE_COLUMNS = {
     "learning_checklist": [],
     "market_dma": ["last_date", "broke_on", "updated_at", "above_since", "next_results"],
     "learning_states": [],
+    "price_history": ["date"],
 }
 STRING_COLUMNS = ("stock", "type", "sector", "Month", "period_label", "source_sheet", "entry_kind", "strike_label", "fund")
 

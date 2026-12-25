@@ -178,6 +178,20 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.24
+
+- **Scans → Option-selling scan** (first section). For each F&O stock: the side from the trend (puts above a
+  non-falling 200 DMA, calls below a falling one), a strike with a target chance of expiring worthless
+  (85 / 90 / 95%) from the stock's 60-day volatility, and a backtest of that exact rule on the stock's own
+  2-year history with your profit target and stop. Shows the win rate with the stop and held to expiry,
+  average win/loss, win/loss ratio, expectancy, a spot stop (200 DMA or strike) and a premium stop, and a
+  strategy that follows your rules (naked puts only on large caps or an index, bull put / bear call spreads
+  otherwise, never a naked stock call, wait when results fall before expiry). **Edge** requires positive
+  expectancy. Premiums are Black-Scholes estimates (adjustable implied-vol premium) because Yahoo carries no
+  NSE option prices. Price history is now kept in a shared table so the scan re-runs instantly when its
+  settings change; F&O names (indices included) are fetched every evening.
+- **Dashboard Reports → Investments → Equity**: Suggestion and Why now sit before Days held.
+
 ## What's new in v3.23
 
 - **Books → Scans** (new page): the 200 DMA tracker, put-selling scan, stocks below their 200 DMA and
