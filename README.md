@@ -178,6 +178,26 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.19
+
+- **Learnings** is now organised in tabs and updated from "Trading and Investing Learnings, Dec 2026":
+  - **Lessons** — 43 lessons from the PDF added (record, strengths, Divi's / PI / eMudhra post-mortems,
+    what worked, the nine mistake patterns, long-term investing rules, exit framework, strategy edge,
+    tax notes), grouped by section with a section filter. Anything already typed is kept.
+  - **Option selling rules** — the 19 rules in one table by category, plus **200-day moving average
+    broken = stop-loss for any trade**. Add with the form (it lands in its category) or edit in the grid.
+  - **Options checklist** — the pre-trade Yes/No check (now with a 200-DMA question; tells you whether
+    the trade fits your rules), the first-48-hours-after-a-shock steps and the thesis template.
+  - **Options learning examples** — The Wheel, The Collar and Pledging Collateral as cards; add, change
+    or delete examples with a form.
+- **Trading Book → Open positions**: Remove and To investment moved to the last columns; Gross profit and
+  ROI % before Brokerage; new auto-calculated **Expected profit, Expected loss, Breakeven and Stop-loss
+  price** after Gross profit (sold options: book at 50% decay, stop at 2× premium — both adjustable; bought
+  options: stop at half the premium, target premium doubles); Grand Total with gross, expected profit and
+  expected loss; **Download open positions (Excel)**.
+- **Investment Book**: Remove is the last column (All entries and Open positions); Sale date and Sale price
+  sit right after Buy price, followed by an editable **200 DMA** (one value per stock).
+
 ## What's new in v3.18
 
 - **Options strategies deployed** — a table on Dashboard Reports, before Breakdown on the yearly tab and

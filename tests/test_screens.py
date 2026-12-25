@@ -1760,7 +1760,7 @@ def test_v318_learnings_page_seed_add_edit():
     assert len(tiers) == 8 and tiers["tier"].iloc[0].startswith("1. Positive expectancy")
     assert "Bull Put Spread" in tiers["strategies"].iloc[0]
     notes = store.load_frame("owner", "learning_notes")
-    assert len(notes) == 6 and "half size" in " ".join(notes["lesson"])
+    assert len(notes) == 49 and "half size" in " ".join(notes["lesson"])     # 6 original + 43 from the Dec PDF
     md = " ".join(m.value for m in at.markdown)
     assert "Fit for you" in md and "Your Divi's log is the evidence" in md
 
@@ -1772,14 +1772,14 @@ def test_v318_learnings_page_seed_add_edit():
     at.run()
     assert not at.exception
     notes = store.load_frame("owner", "learning_notes")
-    assert len(notes) == 7 and notes["topic"].iloc[0] == "Expiry day"
+    assert len(notes) == 50 and notes["topic"].iloc[0] == "Expiry day"
 
     # add a tier row in the grid, delete another
     ed = next(e for e in at.get("data_editor") if "strategies" in e.value.columns)
     at.session_state[ed.key] = {"edited_rows": {}, "deleted_rows": [7],
                                 "added_rows": [{"tier": "7. Event trades", "strategies": "Long Straddle pre-results",
                                                 "why": "Only around results", "fit": "Small size only"}]}
-    next(b for b in at.button if b.key == "learn_tiers_save").click()
+    next(b for b in at.button if b.key == "learnings_save").click()
     at.run()
     tiers = store.load_frame("owner", "learnings")
     assert len(tiers) == 8 and tiers["tier"].iloc[-1] == "7. Event trades"
@@ -1790,3 +1790,122 @@ def test_v318_learnings_page_seed_add_edit():
     at.run()
     md = " ".join(m.value for m in at.markdown)
     assert "7. Event trades" in md and "Short Strangle" not in md
+
+
+# ---------------------------------------------------------------------- v3.19
+def test_v319_trading_book_open_positions_columns_risk_and_export():
+    import pandas as pd
+
+    from core import store
+
+    store.save_frame("owner", "trades", pd.DataFrame({
+        "month": pd.to_datetime(["2026-12-01", "2026-12-01", "2026-11-01"]),
+        "stock": ["TCS", "NIFTY", "INFY"],
+        "type": ["Naked Put Sell", "Short Strangle", "Equity Delivery"],
+        "strike": [2200.0, 24000.0, float("nan")],
+        "qty": [225, 75, 10],
+        "buy": [float("nan"), float("nan"), 1500.0],
+        "sell": [30.0, 100.0, float("nan")],
+        "buy_date": pd.to_datetime([None, None, "2026-11-05"]),
+        "sale_date": pd.to_datetime(["2026-12-03", "2026-12-04", None]),
+        "brokerage": [0.0, 0.0, 0.0], "margin": [150000.0, 120000.0, float("nan")], "lot": [1, 1, float("nan")],
+        "gross_profit": [float("nan"), float("nan"), float("nan")],
+        "roi": [float("nan"), float("nan"), float("nan")],
+    }))
+    at = app("screens/trading_input.py")
+    assert not at.exception, [e.value for e in at.exception]
+    ed = next(e for e in at.get("data_editor") if "exp_profit" in e.value.columns)
+    cols = list(ed.value.columns)
+    assert cols[-2:] == ["Remove", "To investment"]                                   # checkboxes last
+    i = cols.index
+    assert i("gross_profit") < i("exp_profit") < i("exp_loss") < i("breakeven") < i("stop_loss") < i("roi") < i("brokerage")
+    v = ed.value.set_index("stock")
+    assert v.loc["TCS", "exp_profit"] == 3375.0 and v.loc["TCS", "stop_loss"] == 60.0
+    assert v.loc["TCS", "breakeven"] == "2,170.00"
+    assert v.loc["NIFTY", "breakeven"] == "23,900.00 / 24,100.00"
+    assert v.loc["INFY", "breakeven"] == "" and pd.isna(v.loc["INFY", "exp_profit"])   # equity: not priced
+    gt = [m.value for m in at.markdown if "open position(s)" in m.value]
+    assert gt and "Gross profit" in gt[0] and "Expected profit ₹7,125" in gt[0]        # 3,375 + 3,750
+    assert "Expected loss ₹14,250" in gt[0]                                            # 6,750 + 7,500
+    assert any(b.proto.label == "Download open positions (Excel)" for b in at.get("download_button"))
+    # the risk settings drive the numbers
+    at.number_input(key="tb_target_decay").set_value(60)
+    at.run()
+    ed = next(e for e in at.get("data_editor") if "exp_profit" in e.value.columns)
+    assert ed.value.set_index("stock").loc["TCS", "exp_profit"] == 4050.0
+
+
+def test_v319_investment_book_columns_and_dma200():
+    import pandas as pd
+
+    from core import store
+    from core.portfolio import clean_portfolio
+
+    raw = pd.DataFrame({"Month": ["2025-01-01", "2025-02-01", "2025-03-01"], "Sector": ["Energy", "Energy", "IT"],
+                        "Stock": ["RELIANCE", "RELIANCE", "INFY"], "QTY": [10, 30, 5],
+                        "Buy Price": [1000.0, 1200.0, 1500.0]})
+    store.save_frame("owner", "portfolio", clean_portfolio(raw).entries)
+    at = app("screens/portfolio_input.py")
+    ed = next(e for e in at.get("data_editor") if "gift_to" in e.value.columns)
+    cols = list(ed.value.columns)
+    assert cols[-1] == "Remove"
+    assert cols[cols.index("buy") + 1: cols.index("buy") + 4] == ["sale_date", "sale_price", "dma200"]
+    # INFY is pos 0, RELIANCE lots pos 1-2: set the 200 DMA on one RELIANCE lot -> both lots get it
+    at.session_state[ed.key] = {"edited_rows": {"1": {"dma200": 1310.5}}, "added_rows": [], "deleted_rows": []}
+    next(b for b in at.button if b.key == "portfolio_save_edits").click()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    saved = store.load_frame("owner", "portfolio")
+    rel = saved[saved["stock"] == "RELIANCE"]
+    assert (rel["dma200"] == 1310.5).all() and len(rel) == 2
+    assert pd.isna(saved.loc[saved["stock"] == "INFY", "dma200"]).all()
+    # open positions grid: Remove last too
+    oe = next((e for e in at.get("data_editor") if "sell_qty" in e.value.columns), None)
+    if oe is not None:
+        assert list(oe.value.columns)[-1] == "Remove"
+
+
+def test_v319_learnings_tabs_rules_checklist_examples():
+    from core import store
+
+    at = app("screens/learnings.py")
+    assert not at.exception, [e.value for e in at.exception]
+    labels = [t.label for t in at.tabs]
+    assert labels[:5] == ["Lessons", "Option selling rules", "Options checklist", "Options learning examples",
+                          "Strategy tiers"]
+    rules = store.load_frame("owner", "learning_rules")
+    assert len(rules) == 20
+    dma = rules[rules["rule"].str.contains("200-day moving average")]
+    assert len(dma) == 1 and dma["category"].iloc[0] == "Stops and loss limits"
+    md = " ".join(m.value for m in at.markdown)
+    assert "Lot-matched or nothing" in md and "200-day moving average broken" in md
+    assert "The Wheel" in md and "The Collar" in md and "Pledging Collateral" in md
+    assert "Kill criteria" in md                                               # thesis template
+    # add a rule to an existing category: lands after that category's last rule
+    at.selectbox(key="learn_rule_cat").set_value("Events")
+    at.text_input(key="learn_rule_text").set_value("No new shorts on expiry day after 2 pm")
+    next(b for b in at.button if "Add rule" in str(b.label)).click()
+    at.run()
+    rules = store.load_frame("owner", "learning_rules")
+    assert len(rules) == 21
+    ev = rules.index[rules["category"] == "Events"].tolist()
+    assert rules.loc[ev[-1], "rule"] == "No new shorts on expiry day after 2 pm" and ev == list(range(ev[0], ev[-1] + 1))
+    # interactive checklist: all good answers -> passes; one wrong -> stop
+    radios = [r for r in at.radio if r.key and r.key.startswith("chk_")]
+    assert len(radios) == 8
+    for r in radios:
+        r.set_value("No" if "results date" in r.label else "Yes")
+    at.run()
+    assert any("All 8 checks passed" in s.value for s in at.success)
+    next(r for r in at.radio if r.key and r.key.startswith("chk_") and "2 lots" in r.label).set_value("No")
+    at.run()
+    assert any("Don't place the trade yet" in e.value for e in at.error)
+    # edit an example through the form
+    at.selectbox(key="learn_ex_pick").set_value("The Collar")
+    at.run()
+    form_watch = next(t for t in at.text_area if t.label == "Watch out")
+    form_watch.set_value("Only around results.")
+    next(b for b in at.button if "Save example" in str(b.label)).click()
+    at.run()
+    ex = store.load_frame("owner", "learning_examples").set_index("example")
+    assert ex.loc["The Collar", "watch"] == "Only around results." and len(ex) == 3

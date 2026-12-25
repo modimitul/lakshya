@@ -10,6 +10,7 @@ from core.filters import stock_month_filter
 from core.formatting import inr
 from core.portfolio import entry_from_form, sale_from_form, sector_lookup_from_stocks
 from core.metrics import capital_frame, monthly_summary, months_in
+from core.option_risk import RISK_COLUMNS, risk_frame
 from core.strategies import (
     CHARGE_TYPE,
     OTHER_TYPE,
@@ -383,20 +384,102 @@ if trades is not None and not trades.empty:
                        "**Move to Investment Book** — it leaves the Trading Book and lands under Entries saved there.")
             open_pool = stock_month_filter(trades[open_mask], key="tb_open_filter")
             open_order = open_pool.sort_values(["stock", "month", "buy_date"], ascending=[True, False, False], na_position="last").index
-            open_grid = trades.loc[open_order, editable_cols + computed_cols].copy()
-            open_grid.insert(0, "Remove", False)
-            open_grid.insert(1, "To investment", False)
+
+            # Risk settings (options-selling rules): book at 50–60% decay, stop when the premium doubles.
+            _meta = state.get_meta()
+            rs1, rs2, _rs = st.columns([1, 1, 2])
+            target_pct = rs1.number_input(
+                "Book profit at (% decay)", min_value=10, max_value=95, step=5,
+                value=int(_meta.get("tb_target_decay", 50)), key="tb_target_decay",
+                help="Sold options: expected profit assumes you buy back once this much of the premium has "
+                     "decayed. Your rule: book at 50–60% decay.")
+            stop_mult = rs2.number_input(
+                "Stop-loss at (× premium)", min_value=1.1, max_value=5.0, step=0.1, format="%.1f",
+                value=float(_meta.get("tb_stop_multiple", 2.0)), key="tb_stop_multiple",
+                help="Sold options: buy back if the option price reaches this multiple of the premium received. "
+                     "Expected loss = premium × (multiple − 1) × qty.")
+            if (target_pct != _meta.get("tb_target_decay", 50)
+                    or abs(stop_mult - float(_meta.get("tb_stop_multiple", 2.0))) > 1e-9):
+                state.put_meta({"tb_target_decay": int(target_pct), "tb_stop_multiple": float(stop_mult)})
+
+            _lead = [c for c in editable_cols if c not in ("brokerage", "margin", "lot")]
+            _tail = [c for c in ("brokerage", "margin", "lot") if c in editable_cols]
+            open_grid = trades.loc[open_order, _lead].copy()
+            if "gross_profit" in trades.columns:
+                open_grid["gross_profit"] = trades.loc[open_order, "gross_profit"]
+            _risk = risk_frame(trades.loc[open_order], target_pct / 100.0, float(stop_mult))
+            for _c in RISK_COLUMNS:
+                open_grid[_c] = _risk[_c] if not _risk.empty else pd.Series(dtype=float)
+            if "roi" in trades.columns:
+                open_grid["roi"] = trades.loc[open_order, "roi"]
+            for _c in _tail:
+                open_grid[_c] = trades.loc[open_order, _c]
+            open_grid["Remove"] = False
+            open_grid["To investment"] = False
             open_cfg = trade_column_config()
             open_cfg["To investment"] = st.column_config.CheckboxColumn(
                 "To investment", help="Tick positions that are really long-term investments (entered here by "
                                       "mistake), then press 'Move to Investment Book'. The Buy side must be filled.")
+            open_cfg["exp_profit"] = st.column_config.NumberColumn(
+                "Expected profit", format="%.0f",
+                help=f"Sold options: premium × qty × {target_pct}% (booked at {target_pct}% decay). "
+                     "Bought options: premium × qty (target: premium doubles). Blank for strategies one strike "
+                     "can't price (ratios, calendars, hedges, futures).")
+            open_cfg["exp_loss"] = st.column_config.NumberColumn(
+                "Expected loss", format="%.0f",
+                help=f"Loss if the stop is hit. Sold options: premium × ({stop_mult:.1f} − 1) × qty. "
+                     "Bought options: half the premium × qty.")
+            open_cfg["breakeven"] = st.column_config.TextColumn(
+                "Breakeven", help="Underlying price where the position neither gains nor loses at expiry: "
+                                  "strike − premium (put side), strike + premium (call side); two values for "
+                                  "straddles, strangles and condors (using the strike entered).")
+            open_cfg["stop_loss"] = st.column_config.NumberColumn(
+                "Stop-loss price", format="%.2f",
+                help=f"Option price to exit at. Sold options: {stop_mult:.1f}× the premium received (buy back). "
+                     "Bought options: half the premium paid (sell). Also close or roll the session a new strike "
+                     "is listed beyond your short, or the underlying breaks its 200-day moving average.")
             open_edited = st.data_editor(
                 open_grid, hide_index=True, width="stretch", height=min(len(open_grid) + 1, 10) * 35 + 3,
-                disabled=["gross_profit", "roi"], key=f"open_positions_{state.version('capital_version')}_{len(open_order)}_{hash(tuple(open_order)) & 0xffff}",
+                disabled=["gross_profit", "roi"] + RISK_COLUMNS,
+                key=(f"open_positions_{state.version('capital_version')}_{len(open_order)}_"
+                     f"{hash(tuple(open_order)) & 0xffff}_{target_pct}_{stop_mult:.1f}"),
                 column_config=open_cfg,
             )
             _oqty = pd.to_numeric(open_grid.get("qty"), errors="coerce").fillna(0).sum()
-            st.markdown(f"**Grand Total** — {len(open_grid):,} open position(s) · Qty {_oqty:,.0f}")
+            _ogp = pd.to_numeric(open_grid.get("gross_profit"), errors="coerce").fillna(0).sum() \
+                if "gross_profit" in open_grid else 0.0
+            _oexp = pd.to_numeric(open_grid["exp_profit"], errors="coerce").fillna(0).sum()
+            _oloss = pd.to_numeric(open_grid["exp_loss"], errors="coerce").fillna(0).sum()
+            st.markdown(f"**Grand Total** — {len(open_grid):,} open position(s) · Qty {_oqty:,.0f} · "
+                        f"Gross profit {inr(_ogp, prefix='₹')} · Expected profit {inr(_oexp, prefix='₹')} · "
+                        f"Expected loss {inr(_oloss, prefix='₹')}")
+
+            def _open_positions_xlsx() -> bytes:
+                from core.metrics import to_excel_bytes
+                heads = {"month": "Month", "buy_date": "Buy date", "stock": "Stock", "sector": "Sector",
+                         "type": "Type", "strike": "Strike", "expiry": "Expiry", "qty": "Qty", "buy": "Buy",
+                         "sale_date": "Sale date", "sell": "Sell", "gross_profit": "Gross profit",
+                         "exp_profit": "Expected profit", "exp_loss": "Expected loss", "breakeven": "Breakeven",
+                         "stop_loss": "Stop-loss price", "roi": "ROI %", "brokerage": "Brokerage",
+                         "margin": "Margin/lot", "lot": "Lots"}
+                x = open_grid.drop(columns=["Remove", "To investment"]).copy()
+                for c in x.columns:
+                    if pd.api.types.is_datetime64_any_dtype(x[c]):
+                        x[c] = x[c].dt.date
+                tot = {c: "" for c in x.columns}
+                tot[x.columns[0]] = "Grand Total"
+                for c in ("qty", "gross_profit", "exp_profit", "exp_loss"):
+                    if c in x.columns:
+                        tot[c] = float(pd.to_numeric(x[c], errors="coerce").fillna(0).sum())
+                x = pd.concat([x, pd.DataFrame([tot])], ignore_index=True)
+                return to_excel_bytes({"Open positions": x.rename(columns=heads)})
+
+            st.download_button(
+                "Download open positions (Excel)", data=_open_positions_xlsx(),
+                file_name=f"open_positions_{state.current_user()}_{dt.date.today():%Y-%m-%d}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="tb_open_export", help="The open positions shown (after any stock/month filter), with the "
+                                           "expected profit, loss, breakeven and stop-loss columns and a Grand Total.")
             o0, o1, oM, _ = st.columns([1, 1, 1.4, 0.6])
             if o0.button("Close / save", type="primary", key="open_positions_save"):
                 updated, changed = apply_grid_edits(trades, open_order, open_edited, editable_cols)

@@ -975,3 +975,57 @@ def test_v316_auto_fill_from_trading_book():
     assert dec["capital"] == 165000.0 and dec["source"] == "Manual"      # history untouched
     feb = m[m["month"] == pd.Timestamp("2025-02-01")].iloc[0]
     assert feb["net_profit"] == -300.0 and pd.isna(feb["withdrawals"])
+
+
+# ------------------------------------------------------------------ v3.19 ----
+def test_v319_option_risk_formulas():
+    from core.option_risk import position_risk
+    # Naked put sold at ₹30 on strike 2200, 225 qty (premium in Sell, Buy still open)
+    r = position_risk({"type": "Naked Put Sell", "strike": 2200, "sell": 30.0, "buy": None, "qty": 225})
+    assert r["exp_profit"] == 3375.0          # 30 × 225 × 50%
+    assert r["stop_loss"] == 60.0             # buy back at 2× premium
+    assert r["exp_loss"] == 6750.0            # (60 − 30) × 225
+    assert r["breakeven"] == "2,170.00"       # strike − premium
+    # settings change the numbers: book at 60%, stop at 3×
+    r = position_risk({"type": "Naked Put Sell", "strike": 2200, "sell": 30.0, "qty": 225}, 0.6, 3.0)
+    assert r["exp_profit"] == 4050.0 and r["stop_loss"] == 90.0 and r["exp_loss"] == 13500.0
+    # Bull put spread recorded on the Buy side (as the app opens it) still uses the filled premium
+    r = position_risk({"type": "Bull Put Spread", "strike": 24000, "buy": 40.0, "sell": None, "qty": 75})
+    assert r["breakeven"] == "23,960.00" and r["exp_profit"] == 1500.0
+    # covered call: strike + premium
+    assert position_risk({"type": "Covered Call", "strike": 2300, "sell": 25.0, "qty": 225})["breakeven"] == "2,325.00"
+    # short strangle: two breakevens
+    assert position_risk({"type": "Short Strangle", "strike": 24000, "sell": 100.0, "qty": 75})["breakeven"] \
+        == "23,900.00 / 24,100.00"
+    # bought call: stop at half the premium, target premium doubles
+    r = position_risk({"type": "Naked Call Buy", "strike": 1500, "buy": 20.0, "qty": 100})
+    assert r["stop_loss"] == 10.0 and r["exp_loss"] == 1000.0 and r["exp_profit"] == 2000.0
+    assert r["breakeven"] == "1,520.00"
+    # futures / ratios / missing premium -> blank
+    for row in ({"type": "FUTURE Long", "buy": 22000.0, "qty": 75},
+                {"type": "Ratio Spreads", "strike": 100, "sell": 5.0, "qty": 10},
+                {"type": "Naked Put Sell", "strike": 100, "qty": 10}):
+        b = position_risk(row)
+        assert b["breakeven"] == "" and pd.isna(b["exp_profit"]) and pd.isna(b["stop_loss"])
+
+
+def test_v319_learnings_upgrade_keeps_owner_rows():
+    from core.learnings import SEED_VERSION, clean_notes, default_notes, upgrade_learnings
+    mine = pd.concat([default_notes(), pd.DataFrame([{
+        "date": pd.Timestamp("2026-12-22"), "topic": "My own", "lesson": "Typed by me"}])], ignore_index=True)
+    mine = mine.drop(columns=["section"])                     # a v3.18 frame has no section column
+    custom_rules = pd.DataFrame([{"category": "Mine", "rule": "Keep", "detail": ""}])
+    out, seed = upgrade_learnings({"learnings": pd.DataFrame({"tier": ["x"]}), "learning_notes": mine,
+                                   "learning_rules": custom_rules}, 1)
+    assert seed == SEED_VERSION
+    assert "learnings" not in out and "learning_rules" not in out          # owner's own tables untouched
+    assert {"learning_examples", "learning_checklist", "learning_notes"} <= set(out)
+    notes = clean_notes(out["learning_notes"])
+    assert "Typed by me" in set(notes["lesson"])                            # kept
+    assert (notes.loc[notes["topic"] == "Core", "section"] == "Strategy upgrade path").all()   # v1 rows labelled
+    assert len(notes) == 7 + 43
+    # running it again adds nothing
+    again, _ = upgrade_learnings({"learning_notes": out["learning_notes"], "learning_rules": custom_rules,
+                                  "learning_examples": out["learning_examples"],
+                                  "learning_checklist": out["learning_checklist"], "learnings": None}, 1)
+    assert len(clean_notes(again["learning_notes"])) == 50

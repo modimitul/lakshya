@@ -313,7 +313,7 @@ if entries is not None and not entries.empty:
                     "buy": "Buy price", "cost": "Cost", "charges": "Charges", "gift": "Gift",
                     "side": "Side", "sale_date": "Sale date", "price": "Sale price", "sale_value": "Sale value",
                     "profit": "Profit", "roi": "ROI %", "sold_qty": "Sold qty", "sold_cost": "Sold cost",
-                    "lot_ref": "Lot", "first_buy": "First bought"}
+                    "lot_ref": "Lot", "first_buy": "First bought", "dma200": "200 DMA"}
 
             def tidy(df: pd.DataFrame) -> pd.DataFrame:
                 out = df.drop(columns=[c for c in ("src_index", "_store_idx") if c in df.columns]).copy()
@@ -469,7 +469,11 @@ if entries is not None and not entries.empty:
             if month_filter != "All months":
                 _buy_rows = _buy_rows[pd.to_datetime(_buy_rows["month"], errors="coerce").dt.strftime("%b-%y") == month_filter]
             order_all = _buy_rows.sort_values(["stock", "month"], ascending=[True, False], na_position="last").index
-            editable_cols = [c for c in ("month", "sector", "stock", "qty", "buy", "charges", "gift") if c in entries.columns]
+            if "dma200" not in entries.columns:
+                entries = entries.copy()
+                entries["dma200"] = float("nan")   # 200-day moving average, one value per stock (user-entered)
+            editable_cols = [c for c in ("month", "sector", "stock", "qty", "buy", "charges", "gift", "dma200")
+                             if c in entries.columns]
             base = entries.loc[order_all, editable_cols].copy()
 
             def _lot_sale_info(lot_idx):
@@ -489,12 +493,16 @@ if entries is not None and not entries.empty:
             base["sold"] = [x[2] for x in info]
 
             order = base.index
-            grid = base.copy()
-            grid.insert(0, "Remove", False)
+            # Column order: lot details, then the sale (date, price), 200 DMA, sold qty, charges/gift,
+            # gifting, and Remove last.
+            _first = [c for c in ("month", "sector", "stock", "qty", "buy") if c in base.columns]
+            _after = [c for c in ("charges", "gift") if c in base.columns]
+            grid = base[_first + ["sale_date", "sale_price", "dma200", "sold"] + _after].copy()
             # Gift shares to another user: pick the recipient (and optionally a quantity) on the row.
             _gift_users = {u["name"]: u["slug"] for u in state.users() if u["slug"] != state.current_user()}
             grid["gift_to"] = pd.Series([None] * len(grid), index=grid.index, dtype="object")
             grid["gift_qty"] = pd.Series([float("nan")] * len(grid), index=grid.index, dtype="float64")
+            grid["Remove"] = False
             sector_options = sorted(set(COMMON_SECTORS) | set(entries["sector"].dropna().astype(str))) if "sector" in entries.columns else COMMON_SECTORS
             edited = st.data_editor(
                 grid, hide_index=True, width="stretch", height=min(len(grid) + 1, 14) * 35 + 3,
@@ -516,6 +524,12 @@ if entries is not None and not entries.empty:
                                                           help="Editable. Sold lot: change it to correct the sale's quantity, "
                                                                "or set 0 to un-book the sale. Unsold lot: fill it with Sale "
                                                                "date/price to book a partial sale (leave it to sell the whole lot)."),
+                    "dma200": st.column_config.NumberColumn(
+                        "200 DMA", min_value=0.0, format="%.2f",
+                        help="200-day moving average price of the stock — type it in (from your broker/charts). "
+                             "One value per stock: editing it on one lot updates every lot of that stock. "
+                             "Rule: a close below the 200 DMA is the stop-loss for any trade; for a long-term "
+                             "holding it is the prompt to re-read the thesis."),
                     "charges": st.column_config.NumberColumn("Charges", format="%.2f"),
                     "gift": st.column_config.NumberColumn("Gift", format="%.0f"),
                     "gift_to": st.column_config.SelectboxColumn(
@@ -541,6 +555,18 @@ if entries is not None and not entries.empty:
             if r0.button("Save changes", type="primary", key="portfolio_save_edits"):
                 updated, changed = apply_grid_edits(entries, order, edited, editable_cols)
                 changed = list(changed)
+                # 200 DMA is one value per stock: copy an edited value to every lot of that stock
+                if "dma200" in updated.columns:
+                    for pos, idx in enumerate(order):
+                        if not cell_changed(grid.iloc[pos]["dma200"], edited.iloc[pos]["dma200"]):
+                            continue
+                        _stk = str(updated.at[idx, "stock"] or "").strip().upper()
+                        _same = updated["stock"].astype(str).str.strip().str.upper() == _stk
+                        updated.loc[_same, "dma200"] = pd.to_numeric(
+                            pd.Series([edited.iloc[pos]["dma200"]]), errors="coerce").iloc[0]
+                        for _i in updated.index[_same]:
+                            if _i not in changed:
+                                changed.append(_i)
                 sale_requests, sale_errors, unbooked_idx = [], [], []
                 for pos, idx in enumerate(order):
                     e_sd = edited.iloc[pos]["sale_date"]
@@ -778,7 +804,7 @@ if entries is not None and not entries.empty:
             })
             ogrid["avg"] = ogrid["cost"] / ogrid["qty"].where(ogrid["qty"] > 0)
             ogrid = ogrid[["stock", "sector", "qty", "cost", "avg", "sell_qty", "sell_price", "sell_charges", "sale_month"]]
-            ogrid.insert(0, "Remove", False)
+            ogrid["Remove"] = False
             oedited = st.data_editor(
                 ogrid, hide_index=True, width="stretch", height=min(len(ogrid) + 1, 14) * 35 + 3,
                 disabled=["stock", "qty", "cost", "avg"],
