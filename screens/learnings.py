@@ -18,6 +18,8 @@ from core.learnings import (
     RULE_COLUMNS,
     RULE_HEADERS,
     SEED_VERSION,
+    STATE_COLUMNS,
+    STATE_HEADERS,
     TIER_COLUMNS,
     TIER_HEADERS,
     add_note,
@@ -26,10 +28,12 @@ from core.learnings import (
     clean_tiers,
     markdown_table,
     upgrade_learnings,
+    V3_SECTION,
 )
 from core.metrics import to_excel_bytes
 
-FRAMES = ("learnings", "learning_notes", "learning_rules", "learning_examples", "learning_checklist")
+FRAMES = ("learnings", "learning_notes", "learning_rules", "learning_examples", "learning_checklist",
+          "learning_states")
 
 owner = state.user_name()
 st.title("Learnings")
@@ -53,6 +57,7 @@ notes = clean_notes(state.get_frame("learning_notes"))
 rules = clean_text_table(state.get_frame("learning_rules"), RULE_COLUMNS)
 examples = clean_text_table(state.get_frame("learning_examples"), EXAMPLE_COLUMNS)
 checks = clean_text_table(state.get_frame("learning_checklist"), CHECK_COLUMNS)
+states = clean_text_table(state.get_frame("learning_states"), STATE_COLUMNS)
 
 q = st.text_input("Search learnings", placeholder="e.g. 200 DMA, roll, circuit, wheel, Divi's …",
                   key="learn_search").strip().lower()
@@ -88,8 +93,9 @@ def _edit_grid(frame_key: str, df: pd.DataFrame, columns: list[str], headers: di
             _flash_rerun(f"Saved {label} ({len(cleaned)} row(s)).")
 
 
-t_lessons, t_rules, t_check, t_examples, t_tiers = st.tabs(
-    ["Lessons", "Option selling rules", "Options checklist", "Options learning examples", "Strategy tiers"])
+t_lessons, t_rules, t_timing, t_check, t_examples, t_tiers = st.tabs(
+    ["Lessons", "Option selling rules", "Stock put timing", "Options checklist", "Options learning examples",
+     "Strategy tiers"])
 
 # ================================================================== LESSONS ==
 with t_lessons:
@@ -178,6 +184,26 @@ with t_rules:
     _edit_grid("learning_rules", rules, RULE_COLUMNS, RULE_HEADERS, "rules",
                widths={"category": "medium", "rule": "large", "detail": "large"})
 
+# ========================================================== STOCK PUT TIMING ==
+with t_timing:
+    st.subheader("Where a stock should be before you sell a put")
+    st.caption("Four states a stock can be in. The Investment Book's 200 DMA tracker puts every stock in one of "
+               "them each evening and marks the put-ready ones.")
+    shown_s = _match(states)
+    if shown_s.empty:
+        st.info("No rows match the search." if q else "No states yet — add them in the edit grid below.")
+    else:
+        st.markdown(markdown_table(shown_s, STATE_HEADERS))
+    timing_notes = _match(notes[notes["section"] == V3_SECTION])
+    if not timing_notes.empty:
+        st.markdown("##### Notes")
+        for _, r in timing_notes.iterrows():
+            st.markdown(f"**{r['topic']}** — {r['lesson']}")
+        st.caption("These notes live in Lessons (section “Stock put timing”) — edit or add to them there. "
+                   "The 7-point check is in Options checklist → Before any stock put.")
+    _edit_grid("learning_states", states, STATE_COLUMNS, STATE_HEADERS, "stock states",
+               widths={"state": "large", "example": "medium", "verdict": "large"})
+
 # ========================================================== OPTIONS CHECKLIST ==
 with t_check:
     st.subheader("Options checklist")
@@ -191,6 +217,8 @@ with t_check:
         if interactive:
             st.caption("Answer each question before placing the trade. Every answer must match the good answer.")
             answers, failed = {}, []
+            notes_rows = part[~part["pass_if"].str.strip().str.title().isin(["Yes", "No"])]
+            part = part[part["pass_if"].str.strip().str.title().isin(["Yes", "No"])]
             for i, row in part.iterrows():
                 good = row["pass_if"].strip().title()
                 ans = st.radio(row["item"], ["Yes", "No"], index=None, horizontal=True,
@@ -202,9 +230,12 @@ with t_check:
             if failed:
                 st.error("Don't place the trade yet — fix these first:\n\n" + "\n".join(f"- {f}" for f in failed))
             elif done == len(answers):
-                st.success(f"All {len(answers)} checks passed — the trade fits your rules.")
+                st.success(f"All {len(answers)} checks passed — the trade fits your rules."
+                           + "".join(f" {n}" for n in notes_rows["item"]))
             else:
                 st.info(f"{done} of {len(answers)} answered.")
+            for n in notes_rows["item"]:
+                st.caption(f"➜ {n}")
             if st.button("Clear answers", key=f"chk_clear_{abs(hash(name)) % 10**6}"):
                 for i, row in part.iterrows():
                     st.session_state.pop(f"chk_{abs(hash((name, row['item']))) % 10**8}", None)
@@ -284,6 +315,7 @@ st.download_button(
     data=to_excel_bytes({
         "Lessons": notes.assign(date=notes["date"].dt.date).rename(columns=NOTE_HEADERS)[list(NOTE_HEADERS.values())],
         "Option selling rules": rules.rename(columns=RULE_HEADERS),
+        "Stock put timing": states.rename(columns=STATE_HEADERS),
         "Options checklist": checks.rename(columns=CHECK_HEADERS),
         "Options examples": examples.rename(columns={"example": "Example", "what": "What it is",
                                                      "how": "How it works", "watch": "Watch out"}),

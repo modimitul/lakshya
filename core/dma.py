@@ -30,7 +30,26 @@ WINDOW = 200
 HISTORY_PERIOD = "2y"            # ~490 trading days: enough for the DMA and the day it was broken
 DMA_CLASSES = ("Equity", "ETF")  # mutual funds, liquid and debt funds have NAVs, not traded prices
 MARKET_COLUMNS = ["stock", "symbol", "last_close", "last_date", "dma200", "pct_vs_dma", "below",
-                  "broke_on", "days_below", "status", "updated_at"]
+                  "broke_on", "days_below", "dma50", "dma_slope", "dma_trend", "high_52w", "pct_below_high",
+                  "days_above", "above_since", "reclaimed", "state", "next_results", "results_source",
+                  "status", "updated_at"]
+
+# Trend of the 200 DMA: its change over the last SLOPE_SESSIONS sessions
+SLOPE_SESSIONS = 20
+SLOPE_FLAT_PCT = 0.5          # within ±0.5% over 20 sessions = flat
+PULLBACK_MIN, PULLBACK_MAX = 5.0, 12.0   # "pulled back 5–12% to support"
+RECLAIM_MIN, RECLAIM_MAX = 2, 15         # two closes back above, still early
+BASE_MIN_BELOW = 10                      # had spent at least this many sessions below (the base)
+RESULTS_WINDOW_DAYS = 30                 # a monthly put sold ~4 weeks out
+
+STATE_HIGH = "At or near the 52-week high"
+STATE_BEST = "Pullback in an uptrend"
+STATE_RECLAIM = "Just back above the 200 DMA"
+STATE_FIRST_CLOSE = "One close back above the 200 DMA"
+STATE_DEEP = "Above the 200 DMA, more than 12% off the high"
+STATE_ABOVE_FALLING = "Above a falling 200 DMA"
+STATE_BELOW_FALLING = "Below a falling 200 DMA"
+STATE_BELOW = "Below the 200 DMA"
 SKIP_SYMBOLS = {"-", "SKIP", "NONE"}
 
 Fetcher = Callable[[str], pd.Series]
@@ -78,7 +97,33 @@ def compute_dma(closes: pd.Series, window: int = WINDOW) -> dict | None:
         if run < len(idx):
             broke_on = idx[len(idx) - run]
         # else: below for the whole measurable window -> broke_on unknown (NaT)
-    return {
+    # 50 DMA, slope of the 200 DMA, 52-week high (of closes)
+    dma50 = float(c.rolling(50).mean().iloc[-1]) if len(c) >= 50 else float("nan")
+    sma_valid = sma.dropna()
+    if len(sma_valid) > SLOPE_SESSIONS:
+        slope = (float(sma_valid.iloc[-1]) / float(sma_valid.iloc[-1 - SLOPE_SESSIONS]) - 1) * 100
+    else:
+        slope = float("nan")
+    trend = ("Rising" if slope > SLOPE_FLAT_PCT else "Falling" if slope < -SLOPE_FLAT_PCT else "Flat") \
+        if pd.notna(slope) else ""
+    year = c[c.index > c.index[-1] - pd.Timedelta(days=365)]
+    high_52w = float(year.max())
+    pct_below_high = (1 - last_close / high_52w) * 100 if high_52w else float("nan")
+    # current run of closes above the DMA, and the run below it just before (the base)
+    flags = ((c > sma) & sma.notna())[sma.notna()].tolist()
+    days_above = 0
+    for f in reversed(flags):
+        if not f:
+            break
+        days_above += 1
+    below_before = 0
+    for f in reversed(flags[: len(flags) - days_above]):
+        if f:
+            break
+        below_before += 1
+    above_since = sma.dropna().index[len(flags) - days_above] if 0 < days_above < len(flags) else pd.NaT
+    reclaimed = RECLAIM_MIN <= days_above <= RECLAIM_MAX and below_before >= BASE_MIN_BELOW
+    out = {
         "last_close": round(last_close, 2),
         "last_date": pd.Timestamp(c.index[-1]).normalize(),
         "dma200": round(dma, 2),
@@ -86,7 +131,66 @@ def compute_dma(closes: pd.Series, window: int = WINDOW) -> dict | None:
         "below": bool(below),
         "broke_on": broke_on,
         "days_below": int(days_below),
+        "dma50": round(dma50, 2) if pd.notna(dma50) else float("nan"),
+        "dma_slope": round(slope, 2) if pd.notna(slope) else float("nan"),
+        "dma_trend": trend,
+        "high_52w": round(high_52w, 2),
+        "pct_below_high": round(pct_below_high, 2),
+        "days_above": int(days_above),
+        "above_since": above_since,
+        "reclaimed": bool(reclaimed),
     }
+    out["state"] = stock_state(out)
+    return out
+
+
+def stock_state(r: dict) -> str:
+    """Which of the put-selling states a stock is in (from compute_dma's numbers)."""
+    trend = r.get("dma_trend") or ""
+    if r.get("below"):
+        return STATE_BELOW_FALLING if trend == "Falling" else STATE_BELOW
+    if r.get("reclaimed"):
+        return STATE_RECLAIM
+    if int(r.get("days_above") or 0) == 1:      # the previous close was below: it has just crossed
+        return STATE_FIRST_CLOSE
+    if trend == "Falling":
+        return STATE_ABOVE_FALLING
+    pb = r.get("pct_below_high")
+    if pb is None or pd.isna(pb):
+        return ""
+    if pb < PULLBACK_MIN:
+        return STATE_HIGH
+    if pb <= PULLBACK_MAX:
+        return STATE_BEST
+    return STATE_DEEP
+
+
+STATE_ADVICE = {
+    STATE_HIGH: "Skip, or only very far out of the money",
+    STATE_BEST: "Best — trend still with you, richer premium",
+    STATE_RECLAIM: "Good — early, confirmed trend",
+    STATE_FIRST_CLOSE: "Wait for a second close above",
+    STATE_DEEP: "Check the support level first",
+    STATE_ABOVE_FALLING: "Caution — the 200 DMA is still falling",
+    STATE_BELOW_FALLING: "Skip (exception: price-fear fall, floor tested — half size or a spread)",
+    STATE_BELOW: "Skip until two closes back above",
+}
+
+
+def put_ready(row, today: dt.date | None = None) -> str:
+    """Scan verdict from the automatable checklist points: trend + location (the state) and the
+    calendar (no results inside a monthly expiry). Strike, option prices, business and size are
+    still yours to check."""
+    state = str(row.get("state") or "")
+    if state not in (STATE_BEST, STATE_RECLAIM):
+        return "—"
+    today = today or dt.date.today()
+    nr = pd.to_datetime(row.get("next_results"), errors="coerce")
+    if pd.notna(nr):
+        days = (nr.date() - today).days
+        if 0 <= days <= RESULTS_WINDOW_DAYS:
+            return f"Results in {days} day(s) — half size or wait"
+    return "✅ Put-ready"
 
 
 # ----------------------------------------------------------------- fetching --
@@ -98,6 +202,21 @@ def yf_fetcher(symbol: str) -> pd.Series:
     if hist is None or hist.empty or "Close" not in hist.columns:
         return pd.Series(dtype=float)
     return hist["Close"]
+
+
+def yf_results_date(symbol: str) -> pd.Timestamp:
+    """Next results (earnings) date from Yahoo Finance's calendar, NaT when not published.
+    Yahoo's dates for Indian stocks can be estimates or missing — the user can always overwrite."""
+    import yfinance as yf
+
+    cal = yf.Ticker(symbol).calendar or {}
+    dates = cal.get("Earnings Date") or []
+    if not isinstance(dates, (list, tuple)):
+        dates = [dates]
+    today = pd.Timestamp(dt.date.today())
+    future = sorted(pd.Timestamp(d) for d in dates if pd.notna(pd.to_datetime(d, errors="coerce"))
+                    and pd.Timestamp(d) >= today)
+    return future[0] if future else pd.NaT
 
 
 def fetch_closes(symbol: str, fetcher: Fetcher | None = None, retries: int = 3,
@@ -168,7 +287,8 @@ def normalise_market(df: pd.DataFrame | None) -> pd.DataFrame:
 
 
 def refresh(stocks: list[str], market: pd.DataFrame | None, fetcher: Fetcher | None = None,
-            pause: float = 0.6, now: dt.datetime | None = None) -> tuple[pd.DataFrame, dict]:
+            pause: float = 0.6, now: dt.datetime | None = None,
+            results_fetcher: Callable[[str], pd.Timestamp] | None = None) -> tuple[pd.DataFrame, dict]:
     """Fetch and compute the 200 DMA for `stocks`. Returns the updated market frame and a summary
     {ok: [...], failed: {stock: reason}, skipped: [...]}. Rows for stocks not in `stocks` are kept."""
     mk = normalise_market(market).set_index("stock")
@@ -203,6 +323,18 @@ def refresh(stocks: list[str], market: pd.DataFrame | None, fetcher: Fetcher | N
             mk.at[stock, k] = v
         mk.at[stock, "symbol"] = used
         mk.at[stock, "status"] = "OK"
+        # next results date: keep a date the user typed; otherwise try Yahoo's calendar
+        if str(mk.at[stock, "results_source"]) != "you":
+            try:
+                nr = (results_fetcher or yf_results_date)(used)
+            except Exception:  # noqa: BLE001 - optional extra, never fails the refresh
+                nr = pd.NaT
+            old_nr = pd.to_datetime(mk.at[stock, "next_results"], errors="coerce")
+            if pd.notna(nr):
+                mk.at[stock, "next_results"] = pd.Timestamp(nr).normalize()
+                mk.at[stock, "results_source"] = "Yahoo"
+            elif pd.notna(old_nr) and old_nr.date() < (now.date() if hasattr(now, "date") else dt.date.today()):
+                mk.at[stock, "next_results"] = pd.NaT      # a past estimate is no longer useful
         mk.at[stock, "updated_at"] = pd.Timestamp(now)
         summary["ok"].append(stock)
     return mk.reset_index()[MARKET_COLUMNS], summary
@@ -250,5 +382,33 @@ def broken_table(held: pd.DataFrame, market: pd.DataFrame) -> pd.DataFrame:
     return m.sort_values("pct_vs_dma")[cols].reset_index(drop=True)
 
 
-__all__ = ["WINDOW", "MARKET_COLUMNS", "default_symbol", "compute_dma", "fetch_closes", "yf_fetcher",
+def watch_universe(stocks_list: pd.DataFrame | None) -> list[str]:
+    """Stocks Management entries with a market cap (large/mid/small cap equities) — put candidates
+    you may not hold yet. Indices, ETFs and funds have no market cap and are left out."""
+    if stocks_list is None or stocks_list.empty or "stock" not in stocks_list.columns:
+        return []
+    cap = stocks_list.get("marketcap", pd.Series("", index=stocks_list.index)).astype(str).str.lower()
+    keep = cap.str.contains("cap", na=False)
+    return sorted({str(x).strip().upper() for x in stocks_list.loc[keep, "stock"] if str(x).strip()})
+
+
+def scan_table(stocks: list[str], market: pd.DataFrame, held: pd.DataFrame | None = None,
+               today: dt.date | None = None) -> pd.DataFrame:
+    """Every fetched stock in `stocks` with its state, put-ready verdict and held quantity."""
+    mk = normalise_market(market)
+    mk = mk[(mk["status"].astype(str) == "OK") & mk["stock"].isin([str(x).upper() for x in stocks])].copy()
+    if mk.empty:
+        return mk.assign(qty=pd.Series(dtype=float), put_ready=pd.Series(dtype=str))
+    qty = held.set_index("stock")["qty"] if held is not None and not held.empty else pd.Series(dtype=float)
+    mk["qty"] = mk["stock"].map(qty)
+    # states saved by an older version are recomputed from the stored numbers
+    missing = mk["state"].isna() | (mk["state"].astype(str).isin(["", "<NA>", "nan"]))
+    if missing.any():
+        mk.loc[missing, "state"] = [stock_state(r) for r in mk.loc[missing].to_dict("records")]
+    mk["put_ready"] = [put_ready(r, today) for r in mk.to_dict("records")]
+    return mk.reset_index(drop=True)
+
+
+__all__ = ["WINDOW", "MARKET_COLUMNS", "STATE_BEST", "STATE_RECLAIM", "STATE_ADVICE", "stock_state", "put_ready",
+           "watch_universe", "scan_table", "yf_results_date", "default_symbol", "compute_dma", "fetch_closes", "yf_fetcher",
            "held_stocks", "normalise_market", "refresh", "apply_to_entries", "broken_table"]

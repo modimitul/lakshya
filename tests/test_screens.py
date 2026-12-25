@@ -1760,7 +1760,7 @@ def test_v318_learnings_page_seed_add_edit():
     assert len(tiers) == 8 and tiers["tier"].iloc[0].startswith("1. Positive expectancy")
     assert "Bull Put Spread" in tiers["strategies"].iloc[0]
     notes = store.load_frame("owner", "learning_notes")
-    assert len(notes) == 49 and "half size" in " ".join(notes["lesson"])     # 6 original + 43 from the Dec PDF
+    assert len(notes) == 54 and "half size" in " ".join(notes["lesson"])     # 6 original + 43 PDF + 5 put timing
     md = " ".join(m.value for m in at.markdown)
     assert "Fit for you" in md and "Your Divi's log is the evidence" in md
 
@@ -1772,7 +1772,7 @@ def test_v318_learnings_page_seed_add_edit():
     at.run()
     assert not at.exception
     notes = store.load_frame("owner", "learning_notes")
-    assert len(notes) == 50 and notes["topic"].iloc[0] == "Expiry day"
+    assert len(notes) == 55 and notes["topic"].iloc[0] == "Expiry day"
 
     # add a tier row in the grid, delete another
     ed = next(e for e in at.get("data_editor") if "strategies" in e.value.columns)
@@ -1871,8 +1871,8 @@ def test_v319_learnings_tabs_rules_checklist_examples():
     at = app("screens/learnings.py")
     assert not at.exception, [e.value for e in at.exception]
     labels = [t.label for t in at.tabs]
-    assert labels[:5] == ["Lessons", "Option selling rules", "Options checklist", "Options learning examples",
-                          "Strategy tiers"]
+    assert labels[:6] == ["Lessons", "Option selling rules", "Stock put timing", "Options checklist",
+                          "Options learning examples", "Strategy tiers"]
     rules = store.load_frame("owner", "learning_rules")
     assert len(rules) == 20
     dma = rules[rules["rule"].str.contains("200-day moving average")]
@@ -1892,11 +1892,13 @@ def test_v319_learnings_tabs_rules_checklist_examples():
     assert rules.loc[ev[-1], "rule"] == "No new shorts on expiry day after 2 pm" and ev == list(range(ev[0], ev[-1] + 1))
     # interactive checklist: all good answers -> passes; one wrong -> stop
     radios = [r for r in at.radio if r.key and r.key.startswith("chk_")]
-    assert len(radios) == 8
+    assert len(radios) == 8 + 7                                   # option trade + stock put checklists
     for r in radios:
         r.set_value("No" if "results date" in r.label else "Yes")
     at.run()
     assert any("All 8 checks passed" in s.value for s in at.success)
+    put_ok = next(s.value for s in at.success if "All 7 checks passed" in s.value)
+    assert "start of the monthly series" in put_ok                # the "if all seven pass" guidance
     next(r for r in at.radio if r.key and r.key.startswith("chk_") and "2 lots" in r.label).set_value("No")
     at.run()
     assert any("Don't place the trade yet" in e.value for e in at.error)
@@ -1928,9 +1930,10 @@ def test_v320_investment_book_dma_watch(monkeypatch):
 
     prices = {"RELIANCE.NS": [1400.0] * 250 + [1200.0] * 4, "TCS.NS": [3000.0] * 260}
     monkeypatch.setattr(dma, "yf_fetcher", lambda sym: closes(prices[sym]) if sym in prices else pd.Series(dtype=float))
+    monkeypatch.setattr(dma, "yf_results_date", lambda sym: pd.NaT)
 
     at = app("screens/portfolio_input.py")
-    assert any(h.value == "Stocks below their 200 DMA" for h in at.subheader)
+    assert any(h.value == "200 DMA tracker" for h in at.subheader)
     assert any("No 200 DMA data yet" in i.value for i in at.info)
     next(b for b in at.button if b.key == "dma_fetch_now").click()
     at.run()
@@ -1957,3 +1960,77 @@ def test_v320_investment_book_dma_watch(monkeypatch):
     at.run()
     mk = store.load_frame("_shared", "market_dma").set_index("stock")
     assert mk.at["GOLD BEES", "symbol"] == "GOLDBEES.NS"
+
+
+# ---------------------------------------------------------------------- v3.21
+def test_v321_investment_book_above_dma_scan_tables(monkeypatch):
+    import datetime as dt
+
+    import numpy as np
+    import pandas as pd
+
+    import core.dma as dma
+    from core import store
+    from core.portfolio import clean_portfolio
+
+    def closes(vals):
+        return pd.Series(vals, index=pd.bdate_range(end="2026-12-24", periods=len(vals)), dtype=float)
+
+    best = list(np.linspace(100, 150, 250)) + [145.0, 142.0, 140.0, 139.5]
+    prices = {"BEST.NS": best, "WATCHME.NS": best, "RECL.NS": [100.0] * 200 + [90.0] * 40 + [105.0] * 5,
+              "HIGH.NS": list(np.linspace(100, 150, 254)), "DOWN.NS": list(np.linspace(150, 100, 260))}
+    monkeypatch.setattr(dma, "yf_fetcher", lambda s: closes(prices[s]) if s in prices else pd.Series(dtype=float))
+    monkeypatch.setattr(dma, "yf_results_date", lambda s: pd.NaT)
+    store.save_frame("owner", "portfolio", clean_portfolio(pd.DataFrame({
+        "Month": ["2025-01-01"] * 4, "Sector": ["X"] * 4, "Stock": ["BEST", "RECL", "HIGH", "DOWN"],
+        "QTY": [10, 20, 30, 40], "Buy Price": [100.0, 95.0, 110.0, 140.0]})).entries)
+    store.save_frame("_shared", "stocks", pd.DataFrame({"stock": ["WATCHME", "NIFTY"], "sector": ["X", "INDEX"],
+                                                        "marketcap": ["Large cap", None]}))
+    at = app("screens/portfolio_input.py")
+    next(b for b in at.button if b.key == "dma_fetch_now").click()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    vals = [f.value for f in at.dataframe]
+    best_t = next(v for v in vals if "Put-ready" in v.columns and "BEST" in set(v["Stock"]))
+    assert set(best_t["Stock"]) == {"BEST", "WATCHME"}
+    assert best_t.set_index("Stock").at["WATCHME", "Held"] == "—" and best_t.set_index("Stock").at["BEST", "Held"] == "10"
+    assert set(best_t["Put-ready"]) == {"✅ Put-ready"}
+    recl_t = next(v for v in vals if "Put-ready" in v.columns and "RECL" in set(v["Stock"]))
+    assert list(recl_t["Stock"]) == ["RECL"] and recl_t["Days above"].iloc[0] == "5"
+    other = next(v for v in vals if "State" in v.columns and "HIGH" in set(v.get("Stock", [])))
+    assert "Skip, or only very far out of the money" in set(other["Sell OTM puts?"])
+    below = next(v for v in vals if "% below DMA" in v.columns and "DOWN" in set(v["Stock"]))
+    assert below.set_index("Stock").at["DOWN", "200 DMA trend"] == "Falling"
+    # hide the stocks I don't hold
+    at.toggle(key="dma_scan_watch").set_value(False)
+    at.run()
+    vals = [f.value for f in at.dataframe]
+    best_t = next(v for v in vals if "Put-ready" in v.columns and "BEST" in set(v["Stock"]))
+    assert set(best_t["Stock"]) == {"BEST"}
+    # type a results date 10 days out for BEST -> no longer put-ready, and the date is kept as yours
+    ed = next(e for e in at.get("data_editor") if "next_results" in e.value.columns)
+    pos = list(ed.value["stock"]).index("BEST")
+    soon = (dt.date.today() + dt.timedelta(days=10)).isoformat()
+    at.session_state[ed.key] = {"edited_rows": {str(pos): {"next_results": soon}}, "added_rows": [], "deleted_rows": []}
+    next(b for b in at.button if b.key == "dma_symbols_save").click()
+    at.run()
+    mk = store.load_frame("_shared", "market_dma").set_index("stock")
+    assert mk.at["BEST", "results_source"] == "you" and str(mk.at["BEST", "next_results"].date()) == soon
+    vals = [f.value for f in at.dataframe]
+    best_t = next(v for v in vals if "Put-ready" in v.columns and "BEST" in set(v["Stock"]))
+    assert best_t["Put-ready"].iloc[0].startswith("Results in 10 day")
+
+
+def test_v321_learnings_stock_put_timing():
+    from core import store
+
+    at = app("screens/learnings.py")
+    assert not at.exception, [e.value for e in at.exception]
+    states = store.load_frame("owner", "learning_states")
+    assert len(states) == 4 and states["verdict"].iloc[1].startswith("Best")
+    md = " ".join(m.value for m in at.markdown)
+    assert "Above a rising 200 DMA, pulled back 5–12% to support" in md
+    assert "The sweet spot" in md and "Reliance plan" in md
+    checks = store.load_frame("owner", "learning_checklist")
+    put = checks[checks["checklist"] == "Before any stock put"]
+    assert len(put) == 8 and (put["pass_if"] == "Yes").sum() == 7

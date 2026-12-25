@@ -6,6 +6,7 @@ Per-owner frames (encrypted at rest like every other frame):
 * ``learning_rules``      — option-selling rules: ``category | rule | detail``
 * ``learning_examples``   — worked option examples: ``example | what | how | watch``
 * ``learning_checklist``  — checklists: ``checklist | item | pass_if`` (pass_if Yes/No makes it a pre-trade check)
+* ``learning_states``     — where a stock should be before selling a put: ``state | example | verdict``
 * ``learning_notes``      — dated lessons: ``date | section | topic | lesson``
 
 Each starts with the default content below the first time an owner opens the page
@@ -30,7 +31,9 @@ EXAMPLE_HEADERS = {"example": "Example", "what": "What it is", "how": "How it wo
                    "watch": "Watch out"}
 CHECK_COLUMNS = ["checklist", "item", "pass_if"]
 CHECK_HEADERS = {"checklist": "Checklist", "item": "Item", "pass_if": "Good answer"}
-SEED_VERSION = 2
+STATE_COLUMNS = ["state", "example", "verdict"]
+STATE_HEADERS = {"state": "State", "example": "Example", "verdict": "Sell OTM puts?"}
+SEED_VERSION = 3
 
 DEFAULT_TIERS = [
     ("1. Positive expectancy, defined risk (the professional core)",
@@ -416,6 +419,69 @@ PDF_NOTES = [
 ]
 
 
+# ------------------------------------------- v3 content: stock put timing --
+_V3_DATE = dt.date(2026, 12, 25)
+V3_SECTION = "Stock put timing"
+
+DEFAULT_STATES = [
+    ("At a 52-week or all-time high, at resistance, calm market", "Premiums thin, little room left",
+     "Skip, or only very far out of the money"),
+    ("Above a rising 200 DMA, pulled back 5–12% to support", "Dip to the 50 DMA or a prior breakout level",
+     "Best. Trend still with you, richer premium, strike below a real floor"),
+    ("Just back above the 200 DMA after building a base", "Two closes back above it, floor already tested",
+     "Good. An early, confirmed trend"),
+    ("Below a falling 200 DMA", "Reliance now, PI in November",
+     "Skip. Only exception: a price-fear fall (business intact, like TCS at ₹2,000) where the floor has already "
+     "held a test. Even then use half size or a bull put spread"),
+]
+
+STOCK_PUT_CHECKLIST = "Before any stock put"
+DEFAULT_STOCK_PUT_CHECKS = [
+    (STOCK_PUT_CHECKLIST, "Trend: is the price above the 200 DMA, with the 200 DMA flat or rising (or two closes "
+                          "back above it)?", "Yes"),
+    (STOCK_PUT_CHECKLIST, "Location: is it 5–12% below the recent high, near support — not at a high or at "
+                          "resistance?", "Yes"),
+    (STOCK_PUT_CHECKLIST, "Strike: is it below a support level you'd genuinely buy at (usually 6–10% out of the "
+                          "money for a monthly large-cap put)?", "Yes"),
+    (STOCK_PUT_CHECKLIST, "Option prices: are they higher than usual for this stock (often after a market-wide dip "
+                          "when the business hasn't changed)?", "Yes"),
+    (STOCK_PUT_CHECKLIST, "Calendar: no results inside the expiry (or half size if there are), not within 5 sessions "
+                          "of a results gap, and no Budget or RBI decision in the window?", "Yes"),
+    (STOCK_PUT_CHECKLIST, "Business: none of the exit signals fired — and if it fell, is the fall type price fear?",
+     "Yes"),
+    (STOCK_PUT_CHECKLIST, "Size: at most 2 lots per name and 2 names per sector, and does assignment fit your "
+                          "per-name cap (counting what you already hold)?", "Yes"),
+    (STOCK_PUT_CHECKLIST, "If all seven pass: sell at the start of the monthly series, about four weeks out, and buy "
+                          "it back at 50–60% decay.", ""),
+]
+
+V3_NOTES = [
+    ("The sweet spot",
+     "A pullback inside an uptrend sits between the two places to avoid. Not at its highs (thin premium, nowhere "
+     "left to run) and not below a falling 200 DMA (the trend is against you). You want it trending up but having "
+     "just dipped toward support, ideally while option prices are elevated because of general market nervousness."),
+    ("When all seven checks pass",
+     "Sell at the start of the monthly series, about four weeks out, and buy it back at 50–60% decay."),
+    ("What this means right now (Dec 2026)",
+     "Almost every large cap on the screens is at or below its 200 DMA: Reliance, Infosys, NTPC, Bajaj Auto, Maruti, "
+     "Bharti, TCS. When the whole market is like that, very few stocks pass the trend check — that's normal. In "
+     "phases like this the right tool is the index put: diversified, no single-stock gap risk. That matches the "
+     "January index-only plan. Stock puts come back as names get back above their 200 DMAs, and the first ones to "
+     "do it after results are usually the best candidates."),
+    ("Reliance plan",
+     "The earliest good moment is a few sessions after its Q3 results, if ₹1,160 has held. Two closes back above "
+     "~₹1,300 would make it a clean trade."),
+    ("200 DMA tracker",
+     "The Investment Book's 200 DMA tracker shows a put-ready column (above the 200 DMA, % below the 52-week high, "
+     "next results date) and two scan tables — pullback in an uptrend, and just back above the 200 DMA — so the "
+     "checklist can be scanned in seconds each evening."),
+]
+
+
+def default_states() -> pd.DataFrame:
+    return pd.DataFrame(DEFAULT_STATES, columns=STATE_COLUMNS)
+
+
 def default_rules() -> pd.DataFrame:
     return pd.DataFrame(DEFAULT_RULES, columns=RULE_COLUMNS)
 
@@ -462,12 +528,31 @@ def upgrade_learnings(frames: dict, seed: int) -> tuple[dict, int]:
         extra = pdf_notes()
         extra = extra[[(t, l) not in have for t, l in zip(extra["topic"], extra["lesson"])]]
         out["learning_notes"] = clean_notes(pd.concat([extra, notes], ignore_index=True))
+    if seed < 3:
+        if frames.get("learning_states") is None:
+            out["learning_states"] = default_states()
+        checks = out.get("learning_checklist", frames.get("learning_checklist"))
+        checks = clean_text_table(checks, CHECK_COLUMNS)
+        if not (checks["checklist"] == STOCK_PUT_CHECKLIST).any():
+            add = pd.DataFrame(DEFAULT_STOCK_PUT_CHECKS, columns=CHECK_COLUMNS)
+            # put the stock-put checklist right after "Before any option trade"
+            opt = checks.index[checks["checklist"] == "Before any option trade"]
+            cut = int(opt[-1]) + 1 if len(opt) else 0
+            checks = pd.concat([checks.iloc[:cut], add, checks.iloc[cut:]], ignore_index=True)
+            out["learning_checklist"] = checks
+        notes = clean_notes(out.get("learning_notes", frames.get("learning_notes")))
+        have = set(zip(notes["topic"], notes["lesson"]))
+        extra = pd.DataFrame([{"date": pd.Timestamp(_V3_DATE), "section": V3_SECTION, "topic": t, "lesson": l}
+                              for t, l in V3_NOTES if (t, l) not in have])
+        if not extra.empty:
+            out["learning_notes"] = clean_notes(pd.concat([extra, notes], ignore_index=True))
     return out, max(seed, SEED_VERSION)
 
 
 __all__ = [
     "TIER_COLUMNS", "TIER_HEADERS", "NOTE_COLUMNS", "NOTE_HEADERS", "RULE_COLUMNS", "RULE_HEADERS",
     "EXAMPLE_COLUMNS", "EXAMPLE_HEADERS", "CHECK_COLUMNS", "CHECK_HEADERS", "SEED_VERSION",
+    "STATE_COLUMNS", "STATE_HEADERS", "V3_SECTION", "STOCK_PUT_CHECKLIST", "default_states",
     "default_tiers", "default_notes", "default_rules", "default_examples", "default_checklist", "pdf_notes",
     "clean_tiers", "clean_notes", "clean_text_table", "add_note", "markdown_table", "upgrade_learnings",
 ]

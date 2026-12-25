@@ -16,21 +16,26 @@ import sys
 import pandas as pd
 
 from . import store
-from .dma import apply_to_entries, held_stocks, normalise_market, refresh
+from .dma import apply_to_entries, held_stocks, normalise_market, refresh, watch_universe
 
 log = logging.getLogger("lakshya.dma")
 SHARED = "_shared"
 
 
-def run(dry_run: bool = False, fetcher=None, pause: float = 0.6) -> dict:
-    """Refresh the 200 DMA for the union of all owners' held Equity/ETF stocks."""
+def run(dry_run: bool = False, fetcher=None, pause: float = 0.6, results_fetcher=None,
+        include_watchlist: bool = True) -> dict:
+    """Refresh the 200 DMA for all owners' held Equity/ETF stocks plus the Stocks Management
+    equities (put candidates not held yet)."""
     slugs = [u["slug"] for u in store.load_users()]
     portfolios = {s: store.load_frame(s, "portfolio") for s in slugs}
     held = {s: held_stocks(p) for s, p in portfolios.items()}
-    stocks = sorted({stk for h in held.values() for stk in h["stock"]})
-    log.info("200 DMA refresh: %d owner(s), %d held stock(s)%s", len(slugs), len(stocks),
-             " [dry run]" if dry_run else "")
-    market, summary = refresh(stocks, store.load_frame(SHARED, "market_dma"), fetcher=fetcher, pause=pause)
+    held_set = {stk for h in held.values() for stk in h["stock"]}
+    watch = set(watch_universe(store.load_frame(SHARED, "stocks"))) if include_watchlist else set()
+    stocks = sorted(held_set | watch)
+    log.info("200 DMA refresh: %d owner(s), %d held + %d watch-list stock(s) = %d%s", len(slugs), len(held_set),
+             len(watch - held_set), len(stocks), " [dry run]" if dry_run else "")
+    market, summary = refresh(stocks, store.load_frame(SHARED, "market_dma"), fetcher=fetcher, pause=pause,
+                              results_fetcher=results_fetcher)
     summary["updated_lots"] = {}
     if not dry_run:
         store.save_frame(SHARED, "market_dma", market)

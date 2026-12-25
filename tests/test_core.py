@@ -1019,16 +1019,16 @@ def test_v319_learnings_upgrade_keeps_owner_rows():
                                    "learning_rules": custom_rules}, 1)
     assert seed == SEED_VERSION
     assert "learnings" not in out and "learning_rules" not in out          # owner's own tables untouched
-    assert {"learning_examples", "learning_checklist", "learning_notes"} <= set(out)
+    assert {"learning_examples", "learning_checklist", "learning_notes", "learning_states"} <= set(out)
     notes = clean_notes(out["learning_notes"])
     assert "Typed by me" in set(notes["lesson"])                            # kept
     assert (notes.loc[notes["topic"] == "Core", "section"] == "Strategy upgrade path").all()   # v1 rows labelled
-    assert len(notes) == 7 + 43
+    assert len(notes) == 7 + 43 + 5                                         # + stock put timing notes
     # running it again adds nothing
     again, _ = upgrade_learnings({"learning_notes": out["learning_notes"], "learning_rules": custom_rules,
                                   "learning_examples": out["learning_examples"],
                                   "learning_checklist": out["learning_checklist"], "learnings": None}, 1)
-    assert len(clean_notes(again["learning_notes"])) == 50
+    assert len(clean_notes(again["learning_notes"])) == 55
 
 
 # ------------------------------------------------------------------ v3.20 ----
@@ -1082,7 +1082,8 @@ def test_v320_refresh_apply_and_broken_table():
         return pd.Series(dtype=float)
 
     market = pd.DataFrame({"stock": ["SKIPME"], "symbol": ["-"]})
-    mk, summ = refresh(["RELIANCE", "TCS", "NOPE", "SKIPME"], market, fetcher=fake, pause=0)
+    mk, summ = refresh(["RELIANCE", "TCS", "NOPE", "SKIPME"], market, fetcher=fake, pause=0,
+                       results_fetcher=lambda s: pd.NaT)
     assert set(summ["ok"]) == {"RELIANCE", "TCS"} and "NOPE" in summ["failed"] and summ["skipped"] == ["SKIPME"]
     m = mk.set_index("stock")
     assert bool(m.at["RELIANCE", "below"]) and not bool(m.at["TCS", "below"])
@@ -1118,11 +1119,86 @@ def test_v320_daily_job_updates_every_owner(tmp_path, monkeypatch):
     def fake(sym):
         return _closes([1400.0] * 250 + [1200.0] * 3) if sym.startswith("RELIANCE") else _closes([3500.0] * 260)
 
-    dry = dma_job.run(dry_run=True, fetcher=fake, pause=0)
+    nr = lambda s: pd.NaT  # noqa: E731
+    dry = dma_job.run(dry_run=True, fetcher=fake, pause=0, results_fetcher=nr)
     assert dry["stocks"] == ["RELIANCE", "TCS"] and store.load_frame("_shared", "market_dma") is None
     assert "dma200" not in store.load_frame("mitul", "portfolio").columns          # dry run saved nothing
-    summ = dma_job.run(fetcher=fake, pause=0)
+    summ = dma_job.run(fetcher=fake, pause=0, results_fetcher=nr)
     assert set(summ["ok"]) == {"RELIANCE", "TCS"} and summ["updated_lots"] == {"mitul": 1, "priya": 2}
     assert store.load_frame("priya", "portfolio").set_index("stock").at["TCS", "dma200"] == 3500.0
-    again = dma_job.run(fetcher=fake, pause=0)
+    again = dma_job.run(fetcher=fake, pause=0, results_fetcher=nr)
     assert again["updated_lots"] == {}                                             # idempotent
+
+
+# ------------------------------------------------------------------ v3.21 ----
+def _series_best():          # steady uptrend 100 -> 150, then a 7% pullback, still far above a rising 200 DMA
+    import numpy as np
+    return list(np.linspace(100, 150, 250)) + [145.0, 142.0, 140.0, 139.5]
+
+
+def _series_high():
+    import numpy as np
+    return list(np.linspace(100, 150, 254))
+
+
+def _series_reclaim(days_above=5):   # flat, a 40-session base below the DMA, then back above
+    return [100.0] * 200 + [90.0] * 40 + [105.0] * days_above
+
+
+def _series_below_falling():
+    import numpy as np
+    return list(np.linspace(150, 100, 260))
+
+
+def test_v321_stock_states():
+    from core import dma
+    st_best = dma.compute_dma(_closes(_series_best()))
+    assert st_best["state"] == dma.STATE_BEST and st_best["dma_trend"] == "Rising"
+    assert 5 <= st_best["pct_below_high"] <= 12 and st_best["high_52w"] == 150.0
+    assert dma.compute_dma(_closes(_series_high()))["state"] == dma.STATE_HIGH
+    rec = dma.compute_dma(_closes(_series_reclaim(5)))
+    assert rec["state"] == dma.STATE_RECLAIM and rec["days_above"] == 5 and rec["reclaimed"]
+    assert rec["above_since"] == _closes(_series_reclaim(5)).index[-5]
+    assert dma.compute_dma(_closes(_series_reclaim(1)))["state"] == dma.STATE_FIRST_CLOSE
+    bf = dma.compute_dma(_closes(_series_below_falling()))
+    assert bf["state"] == dma.STATE_BELOW_FALLING and bf["dma_trend"] == "Falling"
+    assert "Skip" in dma.STATE_ADVICE[bf["state"]]
+
+
+def test_v321_put_ready_and_watch_universe():
+    import datetime as dt
+
+    from core import dma
+    today = dt.date(2026, 12, 25)
+    assert dma.put_ready({"state": dma.STATE_BEST}, today) == "✅ Put-ready"
+    assert dma.put_ready({"state": dma.STATE_RECLAIM, "next_results": pd.Timestamp("2027-01-04")}, today) \
+        == "Results in 10 day(s) — half size or wait"
+    assert dma.put_ready({"state": dma.STATE_BEST, "next_results": pd.Timestamp("2027-02-15")}, today) == "✅ Put-ready"
+    assert dma.put_ready({"state": dma.STATE_HIGH}, today) == "—"
+    assert dma.put_ready({"state": dma.STATE_BELOW_FALLING}, today) == "—"
+    stocks = pd.DataFrame({"stock": ["NIFTY", "GOLDBEES", "RELIANCE", "PIIND", "TINY"],
+                           "sector": ["INDEX", "ETF", "ENERGY", "CHEM", "X"],
+                           "marketcap": [None, "", "Large cap", "Mid cap", "Small cap"]})
+    assert dma.watch_universe(stocks) == ["PIIND", "RELIANCE", "TINY"]
+
+
+def test_v321_results_date_kept_when_typed_and_job_scans_watchlist(tmp_path, monkeypatch):
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core import dma, dma_job, store
+    series = {"AAA.NS": _series_best(), "BBB.NS": _series_best()}
+    fake = lambda s: _closes(series[s]) if s in series else pd.Series(dtype=float)  # noqa: E731
+    yahoo = lambda s: pd.Timestamp("2099-01-20")  # noqa: E731
+    market = pd.DataFrame({"stock": ["AAA"], "next_results": [pd.Timestamp("2099-02-02")], "results_source": ["you"]})
+    mk, _ = dma.refresh(["AAA", "BBB"], market, fetcher=fake, pause=0, results_fetcher=yahoo)
+    m = mk.set_index("stock")
+    assert m.at["AAA", "next_results"] == pd.Timestamp("2099-02-02") and m.at["AAA", "results_source"] == "you"
+    assert m.at["BBB", "next_results"] == pd.Timestamp("2099-01-20") and m.at["BBB", "results_source"] == "Yahoo"
+    # the daily job also scans Stocks Management equities nobody holds
+    store.save_users(store.add_user(store.load_users(), "Mitul"))
+    store.save_frame("_shared", "stocks", pd.DataFrame({"stock": ["AAA", "NIFTY"], "sector": ["X", "INDEX"],
+                                                        "marketcap": ["Large cap", None]}))
+    summ = dma_job.run(fetcher=fake, pause=0, results_fetcher=lambda s: pd.NaT)
+    assert summ["stocks"] == ["AAA"] and summ["ok"] == ["AAA"]
+    scan = dma.scan_table(["AAA"], store.load_frame("_shared", "market_dma"))
+    assert scan["state"].iloc[0] == dma.STATE_BEST and scan["put_ready"].iloc[0] == "✅ Put-ready"
+    assert pd.isna(scan["qty"].iloc[0])                                        # not held

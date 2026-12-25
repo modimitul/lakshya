@@ -178,6 +178,22 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.21
+
+- **Investment Book → 200 DMA tracker** now scans for put-selling candidates:
+  - **Stocks above their 200 DMA** in two tables — 🟢 *Best*: above a rising 200 DMA, pulled back 5–12%
+    from the 52-week high; 🔵 *Good*: just back above the 200 DMA (2–15 closes) after a base of 10+
+    sessions below. Other above-DMA stocks (at highs, deep pullbacks, falling DMA) are in a collapsible list
+    with their state and what to do.
+  - New columns: 200 DMA trend (rising/flat/falling over 20 sessions), 52-week high, % below high, 50 DMA,
+    days above, next results date and **Put-ready** (trend + location + no results within 30 days).
+  - Scans your holdings plus the large/mid/small caps in Stocks Management (toggle), so stocks you don't
+    hold yet show up as candidates. Next results dates come from Yahoo where published (often estimates);
+    type the confirmed date in the status list and it is kept.
+  - A note appears when most scanned stocks are below their 200 DMA: use the index put instead.
+- **Learnings → Stock put timing** tab: the four states a stock can be in, the sweet-spot notes, the
+  Reliance plan; **Options checklist → Before any stock put**: the 7-point Yes/No check.
+
 ## What's new in v3.20
 
 - **200 DMA fetched automatically.** Every weekday at 16:45 IST a server timer (`lakshya-dma.timer`)
