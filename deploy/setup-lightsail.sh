@@ -105,6 +105,39 @@ sudo systemctl daemon-reload
 sudo systemctl enable "${SERVICE}" >/dev/null 2>&1 || true
 sudo systemctl restart "${SERVICE}"
 
+log "Writing the daily 200 DMA timer (${SERVICE}-dma)"
+# Fetches daily closes for every owner's held stocks after market close (Mon-Fri 16:45 IST),
+# computes the 200-day moving average and updates each Investment Book. Persistent=true runs a
+# missed fetch once the server is back on. Manual run: sudo systemctl start ${SERVICE}-dma
+sudo tee /etc/systemd/system/${SERVICE}-dma.service >/dev/null <<EOF
+[Unit]
+Description=Lakshya daily 200 DMA refresh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=${APP_USER}
+WorkingDirectory=${APP_DIR}
+Environment=LAKSHYA_DATA_DIR=${APP_DIR}/data
+ExecStart=${APP_DIR}/.venv/bin/python -m core.dma_job
+TimeoutStartSec=20min
+EOF
+sudo tee /etc/systemd/system/${SERVICE}-dma.timer >/dev/null <<EOF
+[Unit]
+Description=Run the Lakshya 200 DMA refresh after market close
+
+[Timer]
+OnCalendar=Mon..Fri 16:45 Asia/Kolkata
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now "${SERVICE}-dma.timer" >/dev/null 2>&1 || true
+
 if [ -n "$DOMAIN" ]; then
   log "Installing Caddy for HTTPS on ${DOMAIN}"
   if ! command -v caddy >/dev/null 2>&1; then
@@ -139,3 +172,5 @@ else
 fi
 echo "Data for each owner lives in ${APP_DIR}/data (back this folder up)."
 echo "Update later: re-run this script. Logs: journalctl -u ${SERVICE} -f"
+echo "200 DMA: fetched Mon-Fri 16:45 IST. Run now: sudo systemctl start ${SERVICE}-dma"
+echo "         Next run: systemctl list-timers ${SERVICE}-dma.timer   ·   Log: journalctl -u ${SERVICE}-dma -n 30"

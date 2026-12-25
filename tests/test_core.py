@@ -1029,3 +1029,100 @@ def test_v319_learnings_upgrade_keeps_owner_rows():
                                   "learning_examples": out["learning_examples"],
                                   "learning_checklist": out["learning_checklist"], "learnings": None}, 1)
     assert len(clean_notes(again["learning_notes"])) == 50
+
+
+# ------------------------------------------------------------------ v3.20 ----
+def _closes(values, end="2026-12-24"):
+    idx = pd.bdate_range(end=end, periods=len(values))
+    return pd.Series(values, index=idx, dtype=float)
+
+
+def test_v320_compute_dma_below_and_broke_on():
+    from core.dma import compute_dma
+    # 250 days at 100, then 10 days at 90 -> DMA ~ 99.5, close 90 below it since day 251
+    vals = [100.0] * 250 + [90.0] * 10
+    r = compute_dma(_closes(vals))
+    assert r["dma200"] == round((190 * 100 + 10 * 90) / 200, 2) and r["last_close"] == 90.0
+    assert r["below"] is True and r["days_below"] == 10
+    assert r["broke_on"] == _closes(vals).index[250]
+    assert r["pct_vs_dma"] == round((90 / r["dma200"] - 1) * 100, 2)
+    up = compute_dma(_closes([100.0] * 250 + [110.0] * 5))
+    assert up["below"] is False and up["days_below"] == 0 and pd.isna(up["broke_on"])
+    assert compute_dma(_closes([100.0] * 150)) is None          # fewer than 200 closes
+
+
+def test_v320_fetch_retries_and_bse_fallback():
+    from core.dma import fetch_closes
+    calls = []
+
+    def flaky(sym):
+        calls.append(sym)
+        if len(calls) < 3:
+            raise RuntimeError("429 Too Many Requests")
+        return _closes([1.0] * 210)
+
+    s, used = fetch_closes("TCS.NS", flaky, backoff=0)
+    assert used == "TCS.NS" and len(s) == 210 and calls == ["TCS.NS"] * 3
+
+    def nse_empty(sym):
+        return pd.Series(dtype=float) if sym.endswith(".NS") else _closes([5.0] * 210)
+
+    s, used = fetch_closes("ABC.NS", nse_empty, backoff=0)
+    assert used == "ABC.BO"
+
+
+def test_v320_refresh_apply_and_broken_table():
+    from core.dma import apply_to_entries, broken_table, default_symbol, refresh
+    assert default_symbol("gold bees") == "GOLDBEES.NS"
+    prices = {"RELIANCE.NS": [1400.0] * 250 + [1200.0] * 5, "TCS.NS": [2000.0] * 250 + [2600.0] * 5}
+
+    def fake(sym):
+        if sym in prices:
+            return _closes(prices[sym])
+        return pd.Series(dtype=float)
+
+    market = pd.DataFrame({"stock": ["SKIPME"], "symbol": ["-"]})
+    mk, summ = refresh(["RELIANCE", "TCS", "NOPE", "SKIPME"], market, fetcher=fake, pause=0)
+    assert set(summ["ok"]) == {"RELIANCE", "TCS"} and "NOPE" in summ["failed"] and summ["skipped"] == ["SKIPME"]
+    m = mk.set_index("stock")
+    assert bool(m.at["RELIANCE", "below"]) and not bool(m.at["TCS", "below"])
+    assert "check the symbol" in m.at["NOPE", "status"]
+
+    entries = pd.DataFrame({"stock": ["RELIANCE", "RELIANCE", "TCS", "NOPE"], "qty": [10, 5, 3, 1],
+                            "buy": [1300.0, 1350.0, 2100.0, 10.0], "dma200": [None, None, None, 9.5]})
+    out, n = apply_to_entries(entries, mk)
+    assert n == 3
+    assert (out.loc[out["stock"] == "RELIANCE", "dma200"] == m.at["RELIANCE", "dma200"]).all()
+    assert out.loc[out["stock"] == "NOPE", "dma200"].iloc[0] == 9.5      # not fetched -> typed value kept
+    held = pd.DataFrame({"stock": ["RELIANCE", "TCS"], "sector": ["Energy", "IT"], "qty": [15.0, 3.0],
+                         "cost": [19750.0, 6300.0], "avg": [19750 / 15, 2100.0]})
+    br = broken_table(held, mk)
+    assert list(br["stock"]) == ["RELIANCE"]
+    assert br["value"].iloc[0] == 15 * 1200.0 and br["pl"].iloc[0] == 18000.0 - 19750.0
+    assert int(br["days_below"].iloc[0]) == 5
+
+
+def test_v320_daily_job_updates_every_owner(tmp_path, monkeypatch):
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core import dma_job, store
+    from core.portfolio import clean_portfolio
+    users = store.add_user(store.load_users(), "Mitul")
+    users = store.add_user(users, "Priya")
+    store.save_users(users)
+    store.save_frame("mitul", "portfolio", clean_portfolio(pd.DataFrame({
+        "Month": ["2025-01-01"], "Sector": ["Energy"], "Stock": ["RELIANCE"], "QTY": [10], "Buy Price": [1300.0]})).entries)
+    store.save_frame("priya", "portfolio", clean_portfolio(pd.DataFrame({
+        "Month": ["2025-01-01", "2025-02-01"], "Sector": ["Energy", "IT"], "Stock": ["RELIANCE", "TCS"],
+        "QTY": [5, 2], "Buy Price": [1250.0, 3000.0]})).entries)
+
+    def fake(sym):
+        return _closes([1400.0] * 250 + [1200.0] * 3) if sym.startswith("RELIANCE") else _closes([3500.0] * 260)
+
+    dry = dma_job.run(dry_run=True, fetcher=fake, pause=0)
+    assert dry["stocks"] == ["RELIANCE", "TCS"] and store.load_frame("_shared", "market_dma") is None
+    assert "dma200" not in store.load_frame("mitul", "portfolio").columns          # dry run saved nothing
+    summ = dma_job.run(fetcher=fake, pause=0)
+    assert set(summ["ok"]) == {"RELIANCE", "TCS"} and summ["updated_lots"] == {"mitul": 1, "priya": 2}
+    assert store.load_frame("priya", "portfolio").set_index("stock").at["TCS", "dma200"] == 3500.0
+    again = dma_job.run(fetcher=fake, pause=0)
+    assert again["updated_lots"] == {}                                             # idempotent

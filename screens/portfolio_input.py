@@ -6,7 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from core import state, store
-from core.filters import stock_month_filter
+from core.filters import plain_table, stock_month_filter
 from core.formatting import inr
 from core.parse import apply_grid_edits, cell_changed
 from core.sips import SIP_SOURCE, empty_sips, next_due, normalise_sips, run_autopost
@@ -918,6 +918,119 @@ if entries is not None and not entries.empty:
 
 else:
     st.info("No holdings yet for this owner. Upload a file or add entries with the form.")
+
+# ------------------------------------------------------------ 200 DMA watch ----
+def _dma_section() -> None:
+    from core import dma as _dma
+    from core import dma_job as _job
+
+    market = _job.market_frame()
+    # If the daily job wrote newer prices than this session has seen, reload the portfolio so the
+    # 200 DMA column is current and a later save does not write old values back.
+    _stamp = str(pd.to_datetime(market["updated_at"], errors="coerce").max()) if not market.empty else ""
+    if st.session_state.get("dma_seen") != _stamp:
+        if st.session_state.get("dma_seen") is not None:
+            st.session_state.get("data", {}).get(state.current_user(), {}).pop("portfolio", None)
+            state.bump("portfolio_version")
+        st.session_state["dma_seen"] = _stamp
+
+    held = _dma.held_stocks(state.get_frame("portfolio"))
+    st.subheader("Stocks below their 200 DMA")
+    if held.empty:
+        st.info("No Equity or ETF holdings to watch.")
+        return
+    last = pd.to_datetime(market["updated_at"], errors="coerce").max() if not market.empty else pd.NaT
+    c1, c2 = st.columns([3, 1])
+    c1.caption("Rule: a close below the 200-day moving average is the stop-loss for any trade; for a long-term "
+               "holding it is the prompt to re-read the thesis. The 200 DMA is the average of the last 200 daily "
+               "closes, fetched automatically every weekday after market close"
+               + (f" — last updated **{last:%d-%b-%Y %H:%M}**." if pd.notna(last) else " — not fetched yet."))
+    if c2.button("Fetch now", key="dma_fetch_now", width="stretch",
+                 help="Fetch the latest closes and 200 DMA for every family member's held stocks now."):
+        with st.spinner("Fetching daily closes and computing the 200 DMA…"):
+            summary = _job.run(pause=0.3)
+        st.session_state.get("data", {}).get(state.current_user(), {}).pop("portfolio", None)
+        state.bump("portfolio_version")
+        msg = f"Fetched {len(summary['ok'])} of {len(summary['stocks'])} stock(s)."
+        if summary["failed"]:
+            msg += " Not found: " + ", ".join(summary["failed"]) + " — fix their symbols below."
+        st.session_state["investbook_flash"] = [msg]
+        st.rerun()
+
+    mine = market[market["stock"].isin(held["stock"])]
+    broken = _dma.broken_table(held, market)
+    if mine.empty or not (mine["status"].astype(str) == "OK").any():
+        st.info("No 200 DMA data yet — press **Fetch now** (the server also fetches it every weekday evening).")
+    elif broken.empty:
+        st.success(f"None of your {int((mine['status'] == 'OK').sum())} tracked holdings is below its 200 DMA.")
+    else:
+        view = pd.DataFrame({
+            "Stock": broken["stock"], "Sector": broken["sector"],
+            "Qty held": broken["qty"].map(lambda v: f"{v:,.0f}"),
+            "Avg cost": broken["avg"].map(lambda v: inr(v, 2)),
+            "Last close": broken["last_close"].map(lambda v: inr(v, 2)),
+            "200 DMA": pd.to_numeric(broken["dma200"], errors="coerce").map(lambda v: inr(v, 2)),
+            "% below DMA": broken["pct_vs_dma"].map(lambda v: f"{v:.2f}%"),
+            "Broke below on": pd.to_datetime(broken["broke_on"], errors="coerce").map(
+                lambda d: d.strftime("%d-%b-%y") if pd.notna(d) else "over a year ago"),
+            "Days below": broken["days_below"].map(lambda v: f"{int(v):,}" if pd.notna(v) else ""),
+            "Cost held": broken["cost"].map(inr), "Value at close": broken["value"].map(inr),
+            "Unrealised P/L": broken["pl"].map(inr),
+        })
+        tot = {k: "" for k in view.columns}
+        tot.update({"Stock": "Grand Total", "Cost held": inr(broken["cost"].sum()),
+                    "Value at close": inr(broken["value"].sum()), "Unrealised P/L": inr(broken["pl"].sum())})
+        plain_table(pd.concat([view, pd.DataFrame([tot])], ignore_index=True), key="tbl_dma_broken",
+                    full_height=len(view) <= 25)
+        st.caption(f"{len(broken)} holding(s) closed below the 200 DMA, deepest break first. Days below counts "
+                   "trading days since the close first went under the average.")
+
+    with st.expander(f"200 DMA status — all {len(held)} held stock(s) and their ticker symbols"):
+        st.caption("Each stock is looked up on NSE as SYMBOL.NS (then BSE as .BO). If a stock shows **check the "
+                   "symbol** or **Fetch failed**, type its exchange ticker (e.g. GOLDBEES, M&M, 500325.BO) and press "
+                   "Save symbols; type **-** to stop fetching a stock.")
+        sym = market.set_index("stock") if not market.empty else pd.DataFrame(columns=_dma.MARKET_COLUMNS).set_index("stock")
+        status = pd.DataFrame({"stock": held["stock"]})
+        status["symbol"] = status["stock"].map(lambda s: sym["symbol"].get(s) if s in sym.index and
+                                               isinstance(sym["symbol"].get(s), str) else _dma.default_symbol(s))
+        for c in ("last_close", "dma200", "pct_vs_dma", "status"):
+            status[c] = status["stock"].map(lambda s, c=c: sym[c].get(s) if s in sym.index else None)
+        status["status"] = status["status"].fillna("Not fetched yet")
+        s_edit = st.data_editor(
+            status, hide_index=True, width="stretch", disabled=["stock", "last_close", "dma200", "pct_vs_dma", "status"],
+            key=f"dma_symbols_{abs(hash(tuple(status['symbol'].astype(str)))) % 100000}",
+            column_config={
+                "stock": st.column_config.TextColumn("Stock"),
+                "symbol": st.column_config.TextColumn("Ticker symbol", help="NSE ticker (RELIANCE or RELIANCE.NS), "
+                                                                            "BSE as 500325.BO, or - to skip."),
+                "last_close": st.column_config.NumberColumn("Last close", format="%.2f"),
+                "dma200": st.column_config.NumberColumn("200 DMA", format="%.2f"),
+                "pct_vs_dma": st.column_config.NumberColumn("% vs DMA", format="%.2f"),
+                "status": st.column_config.TextColumn("Status"),
+            },
+        )
+        if st.button("Save symbols", key="dma_symbols_save"):
+            mk = market.set_index("stock") if not market.empty else pd.DataFrame(columns=_dma.MARKET_COLUMNS).set_index("stock")
+            changed = 0
+            for _, r in s_edit.iterrows():
+                new_sym = str(r["symbol"] or "").strip().upper()
+                old_sym = str(mk["symbol"].get(r["stock"], "") or "") if r["stock"] in mk.index else ""
+                if new_sym and new_sym != old_sym:
+                    if r["stock"] not in mk.index:
+                        mk.loc[r["stock"]] = pd.Series(dtype="object")
+                    mk.at[r["stock"], "symbol"] = new_sym if new_sym == "-" or "." in new_sym else f"{new_sym}.NS"
+                    mk.at[r["stock"], "status"] = "Symbol changed — fetch to update"
+                    changed += 1
+            if changed:
+                store.save_frame("_shared", "market_dma", _dma.normalise_market(mk.reset_index()))
+                st.session_state["investbook_flash"] = [f"Saved {changed} symbol(s). Press Fetch now to update them."]
+                st.rerun()
+            else:
+                st.info("No symbols were changed.")
+
+
+if entries is not None and not entries.empty:
+    _dma_section()
 
 st.page_link("screens/reports.py", label="Go to Dashboard Reports", icon="📊")
 

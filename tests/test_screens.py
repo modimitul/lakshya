@@ -1909,3 +1909,51 @@ def test_v319_learnings_tabs_rules_checklist_examples():
     at.run()
     ex = store.load_frame("owner", "learning_examples").set_index("example")
     assert ex.loc["The Collar", "watch"] == "Only around results." and len(ex) == 3
+
+
+# ---------------------------------------------------------------------- v3.20
+def test_v320_investment_book_dma_watch(monkeypatch):
+    import pandas as pd
+
+    import core.dma as dma
+    from core import store
+    from core.portfolio import clean_portfolio
+
+    store.save_frame("owner", "portfolio", clean_portfolio(pd.DataFrame({
+        "Month": ["2025-01-01", "2025-02-01", "2025-03-01"], "Sector": ["Energy", "IT", "Gold"],
+        "Stock": ["RELIANCE", "TCS", "GOLD BEES"], "QTY": [10, 4, 100], "Buy Price": [1300.0, 3000.0, 60.0]})).entries)
+
+    def closes(vals):
+        return pd.Series(vals, index=pd.bdate_range(end="2026-12-24", periods=len(vals)), dtype=float)
+
+    prices = {"RELIANCE.NS": [1400.0] * 250 + [1200.0] * 4, "TCS.NS": [3000.0] * 260}
+    monkeypatch.setattr(dma, "yf_fetcher", lambda sym: closes(prices[sym]) if sym in prices else pd.Series(dtype=float))
+
+    at = app("screens/portfolio_input.py")
+    assert any(h.value == "Stocks below their 200 DMA" for h in at.subheader)
+    assert any("No 200 DMA data yet" in i.value for i in at.info)
+    next(b for b in at.button if b.key == "dma_fetch_now").click()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any("Fetched 2 of 3" in s.value and "GOLDBEES" in s.value.replace(" ", "") for s in at.success)
+
+    vals = [f.value for f in at.dataframe]
+    body = next(v for v in vals if "% below DMA" in v.columns and len(v) >= 1 and v.iloc[0, 0] != "Grand Total")
+    assert list(body["Stock"]) == ["RELIANCE"] and body["Days below"].iloc[0] == "4"
+    tot = next(v for v in vals if "% below DMA" in v.columns and v.iloc[0, 0] == "Grand Total")
+    assert tot["Unrealised P/L"].iloc[0] == "-1,000"                          # 10 × 1,200 − 13,000
+    # Investment Book lots now carry the fetched 200 DMA
+    saved = store.load_frame("owner", "portfolio").set_index("stock")
+    assert saved.at["TCS", "dma200"] == 3000.0 and saved.at["RELIANCE", "dma200"] > 1200
+    ed = next(e for e in at.get("data_editor") if "gift_to" in e.value.columns)
+    assert ed.value.set_index("stock").at["TCS", "dma200"] == 3000.0               # grid shows it
+
+    # fix the ETF's symbol, then fetch again
+    prices["GOLDBEES.NS"] = [100.0] * 260
+    sym_ed = next(e for e in at.get("data_editor") if "symbol" in e.value.columns)
+    pos = list(sym_ed.value["stock"]).index("GOLD BEES")
+    at.session_state[sym_ed.key] = {"edited_rows": {str(pos): {"symbol": "GOLDBEES"}}, "added_rows": [], "deleted_rows": []}
+    next(b for b in at.button if b.key == "dma_symbols_save").click()
+    at.run()
+    mk = store.load_frame("_shared", "market_dma").set_index("stock")
+    assert mk.at["GOLD BEES", "symbol"] == "GOLDBEES.NS"

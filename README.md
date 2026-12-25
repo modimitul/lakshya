@@ -178,6 +178,19 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.20
+
+- **200 DMA fetched automatically.** Every weekday at 16:45 IST a server timer (`lakshya-dma.timer`)
+  fetches daily closing prices for every family member's held Equity/ETF stocks, computes the 200-day
+  moving average (average of the last 200 closes) and writes it into the Investment Book's 200 DMA
+  column. Prices come from Yahoo Finance's NSE listing via `yfinance` (BSE fallback), not
+  dividend-adjusted. Screener.in shows its DMA only to logged-in users and has no API, so it is not used.
+- **Investment Book → Stocks below their 200 DMA**: held stocks whose last close is under the 200 DMA,
+  deepest break first, with the day it broke below, days below, cost, value and unrealised P/L, plus a
+  **Fetch now** button and a status list where a stock's ticker symbol can be corrected (or `-` to skip).
+- Manual run on the server: `sudo systemctl start lakshya-dma`; log: `journalctl -u lakshya-dma -n 30`;
+  dry run: `cd ~/lakshya && LAKSHYA_DATA_DIR=~/lakshya/data .venv/bin/python -m core.dma_job --dry-run`.
+
 ## What's new in v3.19
 
 - **Learnings** is now organised in tabs and updated from "Trading and Investing Learnings, Dec 2026":

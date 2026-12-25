@@ -9,3 +9,4 @@ sqlalchemy>=2.0
 cryptography
 streamlit-aggrid
 streamlit-plotly-events
+yfinance>=1.0   # daily closes for the 200 DMA (core/dma.py)
