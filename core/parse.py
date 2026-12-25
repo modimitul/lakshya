@@ -905,6 +905,8 @@ _STOCKLIST_ALIASES = {
     "stock name": "stock", "stock": "stock", "name": "stock", "symbol": "stock", "scrip": "stock",
     "marketcap": "marketcap", "market cap": "marketcap", "cap": "marketcap", "mcap": "marketcap",
     "note": "note", "notes": "note", "remark": "note", "remarks": "note",
+    "ticker": "ticker", "ticker symbol": "ticker", "nse symbol": "ticker", "nse code": "ticker",
+    "nse ticker": "ticker", "yahoo symbol": "ticker", "bse code": "ticker",
 }
 
 
@@ -936,6 +938,14 @@ def clean_stock_list(frame: pd.DataFrame):
         key = str(col).strip().lower()
         if key in _STOCKLIST_ALIASES and _STOCKLIST_ALIASES[key] not in cols:
             cols[_STOCKLIST_ALIASES[key]] = col
+    # a separate "Symbol" column next to a "Stock Name" column is the ticker, not the name
+    if "ticker" not in cols:
+        name_cols = {str(c).strip().lower() for c in frame.columns}
+        if "symbol" in name_cols and ({"stock name", "name", "stock"} & name_cols):
+            cols["ticker"] = next(c for c in frame.columns if str(c).strip().lower() == "symbol")
+            if cols.get("stock") is cols["ticker"]:
+                cols["stock"] = next(c for c in frame.columns
+                                     if str(c).strip().lower() in ("stock name", "name", "stock"))
     if "stock" not in cols:
         return None, ["No 'Stock Name' column found. Expected headers: Sector, Stock Name, Marketcap."], warnings
     out = pd.DataFrame({"stock": frame[cols["stock"]].map(lambda v: "" if v is None else str(v).strip().upper())})
@@ -950,8 +960,12 @@ def clean_stock_list(frame: pd.DataFrame):
         bad = sorted(set(str(v).strip() for v in raw_cap[unmapped]))[:5]
         warnings.append(f"{int(unmapped.sum())} row(s) have a Marketcap that is not Large/Mid/Small cap "
                         f"(e.g. {', '.join(bad)}); it was left blank.")
-    out["note"] = (frame[cols["note"]].map(lambda v: "" if v is None else str(v).strip())
-                   if "note" in cols else "")
+    out["note"] = (frame[cols["note"]].map(
+        lambda v: "" if v is None or str(v).strip().lower() in ("nan", "none", "<na>") else str(v).strip())
+        if "note" in cols else "")
+    out["ticker"] = (frame[cols["ticker"]].map(
+        lambda v: "" if v is None or str(v).strip().lower() in ("nan", "none") else str(v).strip().upper())
+        if "ticker" in cols else "")
     out = out[out["stock"] != ""]
     before = len(out)
     out = out.drop_duplicates(subset="stock", keep="first").reset_index(drop=True)
@@ -969,6 +983,7 @@ def stocklist_template_bytes() -> bytes:
         "Sector": ["INDEX", "IT", "BANK", "CHEMICALS"],
         "Stock Name": ["NIFTY", "TCS", "HDFC BANK", "SRF"],
         "Marketcap": ["", "Large cap", "Large cap", "Mid cap"],
+        "Ticker": ["", "TCS", "HDFCBANK", "SRF"],
     })
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:

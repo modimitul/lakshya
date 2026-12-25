@@ -1931,6 +1931,8 @@ def test_v320_investment_book_dma_watch(monkeypatch):
     prices = {"RELIANCE.NS": [1400.0] * 250 + [1200.0] * 4, "TCS.NS": [3000.0] * 260}
     monkeypatch.setattr(dma, "yf_fetcher", lambda sym: closes(prices[sym]) if sym in prices else pd.Series(dtype=float))
     monkeypatch.setattr(dma, "yf_results_date", lambda sym: pd.NaT)
+    import core.symbols as _sy
+    monkeypatch.setattr(_sy, "yf_search", lambda q: [])
 
     at = app("screens/portfolio_input.py")
     assert any(h.value == "200 DMA tracker" for h in at.subheader)
@@ -1981,6 +1983,8 @@ def test_v321_investment_book_above_dma_scan_tables(monkeypatch):
               "HIGH.NS": list(np.linspace(100, 150, 254)), "DOWN.NS": list(np.linspace(150, 100, 260))}
     monkeypatch.setattr(dma, "yf_fetcher", lambda s: closes(prices[s]) if s in prices else pd.Series(dtype=float))
     monkeypatch.setattr(dma, "yf_results_date", lambda s: pd.NaT)
+    import core.symbols as _sy
+    monkeypatch.setattr(_sy, "yf_search", lambda q: [])
     store.save_frame("owner", "portfolio", clean_portfolio(pd.DataFrame({
         "Month": ["2025-01-01"] * 4, "Sector": ["X"] * 4, "Stock": ["BEST", "RECL", "HIGH", "DOWN"],
         "QTY": [10, 20, 30, 40], "Buy Price": [100.0, 95.0, 110.0, 140.0]})).entries)
@@ -2034,3 +2038,62 @@ def test_v321_learnings_stock_put_timing():
     checks = store.load_frame("owner", "learning_checklist")
     put = checks[checks["checklist"] == "Before any stock put"]
     assert len(put) == 8 and (put["pass_if"] == "Yes").sum() == 7
+
+
+# ---------------------------------------------------------------------- v3.22
+def test_v322_stocks_management_tickers_and_ib_master_copy(monkeypatch):
+    import pandas as pd
+
+    import core.dma as dma
+    import core.symbols as sy
+    from core import store
+    from core.portfolio import clean_portfolio
+
+    def closes(vals):
+        return pd.Series(vals, index=pd.bdate_range(end="2026-12-24", periods=len(vals)), dtype=float)
+
+    have = {"BAJFINANCE.NS", "ASIANPAINT.NS"}
+    monkeypatch.setattr(dma, "yf_fetcher", lambda s: closes([100.0] * 220) if s in have else pd.Series(dtype=float))
+    monkeypatch.setattr(dma, "yf_results_date", lambda s: pd.NaT)
+    monkeypatch.setattr(sy, "yf_search", lambda q: ["HOLDCO.NS"] if "HOLDINGS" in q.upper() else [])
+    store.save_frame("_shared", "stocks", pd.DataFrame({
+        "stock": ["BAJAJ FINANCE", "ASIANPAINTS", "XYZ HOLDINGS", "NIFTY"], "sector": ["NBFC", "PAINT", "X", "INDEX"],
+        "marketcap": ["Large cap", "Large cap", "Small cap", ""], "note": ["", "", "", ""]}))
+    at = app("screens/stocks.py")
+    ed = next(e for e in at.get("data_editor") if "Ticker" in e.value.columns)
+    assert "Price check" in ed.value.columns
+    next(b for b in at.button if b.key == "stocks_find_tickers").click()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    flash = " ".join(s.value for s in at.success)
+    assert "2 found" in flash and "Not found" in flash and "XYZ HOLDINGS" in flash
+    sl = store.load_frame("_shared", "stocks").set_index("stock")
+    assert sl.at["BAJAJ FINANCE", "ticker"] == "BAJFINANCE" and sl.at["ASIANPAINTS", "ticker"] == "ASIANPAINT"
+    ed = next(e for e in at.get("data_editor") if "Ticker" in e.value.columns)
+    pc = ed.value.set_index("Stock")["Price check"]
+    assert pc["BAJAJ FINANCE"].startswith("✓ BAJFINANCE.NS") and "Not found" in pc["XYZ HOLDINGS"]
+    assert pc["NIFTY"] == ""                                                   # indices aren't price-checked
+
+    # the search found HOLDCO for "XYZ HOLDINGS" but it has no prices; type the right ticker once, here
+    have.add("XYZH.NS")
+    pos = list(ed.value["Stock"]).index("XYZ HOLDINGS")
+    at.session_state[ed.key] = {"edited_rows": {str(pos): {"Ticker": "XYZH"}}, "added_rows": [], "deleted_rows": []}
+    next(b for b in at.button if "Save list" in str(b.label)).click()
+    at.run()
+    assert store.load_frame("_shared", "stocks").set_index("stock").at["XYZ HOLDINGS", "ticker"] == "XYZH"
+    mk = store.load_frame("_shared", "market_dma").set_index("stock")
+    assert mk.at["XYZ HOLDINGS", "status"] == "Ticker changed — fetch to update"
+
+    # Investment Book: a holding under an odd name gets its ticker typed in the status list ->
+    # saved to Stocks Management when the stock is listed there
+    store.save_frame("owner", "portfolio", clean_portfolio(pd.DataFrame({
+        "Month": ["2025-01-01"], "Sector": ["PAINT"], "Stock": ["ASIANPAINTS"], "QTY": [10],
+        "Buy Price": [2500.0]})).entries)
+    at = app("screens/portfolio_input.py")
+    sed = next(e for e in at.get("data_editor") if "symbol_source" in e.value.columns)
+    pos = list(sed.value["stock"]).index("ASIANPAINTS")
+    at.session_state[sed.key] = {"edited_rows": {str(pos): {"symbol": "ASIANPAINT.BO"}}, "added_rows": [],
+                                 "deleted_rows": []}
+    next(b for b in at.button if b.key == "dma_symbols_save").click()
+    at.run()
+    assert store.load_frame("_shared", "stocks").set_index("stock").at["ASIANPAINTS", "ticker"] == "ASIANPAINT.BO"

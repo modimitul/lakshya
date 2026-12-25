@@ -1083,11 +1083,11 @@ def test_v320_refresh_apply_and_broken_table():
 
     market = pd.DataFrame({"stock": ["SKIPME"], "symbol": ["-"]})
     mk, summ = refresh(["RELIANCE", "TCS", "NOPE", "SKIPME"], market, fetcher=fake, pause=0,
-                       results_fetcher=lambda s: pd.NaT)
+                       results_fetcher=lambda s: pd.NaT, searcher=lambda q: [])
     assert set(summ["ok"]) == {"RELIANCE", "TCS"} and "NOPE" in summ["failed"] and summ["skipped"] == ["SKIPME"]
     m = mk.set_index("stock")
     assert bool(m.at["RELIANCE", "below"]) and not bool(m.at["TCS", "below"])
-    assert "check the symbol" in m.at["NOPE", "status"]
+    assert "Not found on NSE/BSE" in m.at["NOPE", "status"]
 
     entries = pd.DataFrame({"stock": ["RELIANCE", "RELIANCE", "TCS", "NOPE"], "qty": [10, 5, 3, 1],
                             "buy": [1300.0, 1350.0, 2100.0, 10.0], "dma200": [None, None, None, 9.5]})
@@ -1120,13 +1120,13 @@ def test_v320_daily_job_updates_every_owner(tmp_path, monkeypatch):
         return _closes([1400.0] * 250 + [1200.0] * 3) if sym.startswith("RELIANCE") else _closes([3500.0] * 260)
 
     nr = lambda s: pd.NaT  # noqa: E731
-    dry = dma_job.run(dry_run=True, fetcher=fake, pause=0, results_fetcher=nr)
+    dry = dma_job.run(dry_run=True, fetcher=fake, pause=0, results_fetcher=nr, searcher=lambda q: [])
     assert dry["stocks"] == ["RELIANCE", "TCS"] and store.load_frame("_shared", "market_dma") is None
     assert "dma200" not in store.load_frame("mitul", "portfolio").columns          # dry run saved nothing
-    summ = dma_job.run(fetcher=fake, pause=0, results_fetcher=nr)
+    summ = dma_job.run(fetcher=fake, pause=0, results_fetcher=nr, searcher=lambda q: [])
     assert set(summ["ok"]) == {"RELIANCE", "TCS"} and summ["updated_lots"] == {"mitul": 1, "priya": 2}
     assert store.load_frame("priya", "portfolio").set_index("stock").at["TCS", "dma200"] == 3500.0
-    again = dma_job.run(fetcher=fake, pause=0, results_fetcher=nr)
+    again = dma_job.run(fetcher=fake, pause=0, results_fetcher=nr, searcher=lambda q: [])
     assert again["updated_lots"] == {}                                             # idempotent
 
 
@@ -1189,7 +1189,8 @@ def test_v321_results_date_kept_when_typed_and_job_scans_watchlist(tmp_path, mon
     fake = lambda s: _closes(series[s]) if s in series else pd.Series(dtype=float)  # noqa: E731
     yahoo = lambda s: pd.Timestamp("2099-01-20")  # noqa: E731
     market = pd.DataFrame({"stock": ["AAA"], "next_results": [pd.Timestamp("2099-02-02")], "results_source": ["you"]})
-    mk, _ = dma.refresh(["AAA", "BBB"], market, fetcher=fake, pause=0, results_fetcher=yahoo)
+    mk, _ = dma.refresh(["AAA", "BBB"], market, fetcher=fake, pause=0, results_fetcher=yahoo,
+                        searcher=lambda q: [])
     m = mk.set_index("stock")
     assert m.at["AAA", "next_results"] == pd.Timestamp("2099-02-02") and m.at["AAA", "results_source"] == "you"
     assert m.at["BBB", "next_results"] == pd.Timestamp("2099-01-20") and m.at["BBB", "results_source"] == "Yahoo"
@@ -1197,8 +1198,91 @@ def test_v321_results_date_kept_when_typed_and_job_scans_watchlist(tmp_path, mon
     store.save_users(store.add_user(store.load_users(), "Mitul"))
     store.save_frame("_shared", "stocks", pd.DataFrame({"stock": ["AAA", "NIFTY"], "sector": ["X", "INDEX"],
                                                         "marketcap": ["Large cap", None]}))
-    summ = dma_job.run(fetcher=fake, pause=0, results_fetcher=lambda s: pd.NaT)
+    summ = dma_job.run(fetcher=fake, pause=0, results_fetcher=lambda s: pd.NaT, searcher=lambda q: [])
     assert summ["stocks"] == ["AAA"] and summ["ok"] == ["AAA"]
     scan = dma.scan_table(["AAA"], store.load_frame("_shared", "market_dma"))
     assert scan["state"].iloc[0] == dma.STATE_BEST and scan["put_ready"].iloc[0] == "✅ Put-ready"
     assert pd.isna(scan["qty"].iloc[0])                                        # not held
+
+
+# ------------------------------------------------------------------ v3.22 ----
+def test_v322_symbol_aliases_and_defaults():
+    from core import symbols as sy
+    assert sy.alias_symbol("BAJAJ FINANCE") == "BAJFINANCE.NS"
+    assert sy.alias_symbol("ASIANPAINTS") == "ASIANPAINT.NS"
+    assert sy.alias_symbol("BAJAJ FINSERV") == "BAJAJFINSV.NS"
+    assert sy.alias_symbol("Bajaj Holdings & Investment Ltd") == "BAJAJHLDNG.NS"
+    assert sy.alias_symbol("BERGERPAINT") == "BERGEPAINT.NS"
+    assert sy.alias_symbol("M&M") == "M&M.NS" and sy.alias_symbol("L&T") == "LT.NS"
+    assert sy.alias_symbol("SOME UNKNOWN CO") is None
+    assert sy.default_symbol("BAJAJ-AUTO") == "BAJAJ-AUTO.NS" and sy.default_symbol("gold bees") == "GOLDBEES.NS"
+    assert sy.with_suffix("500325.BO") == "500325.BO" and sy.with_suffix("tcs") == "TCS.NS"
+    assert sy.candidates("BAJAJ FINANCE", typed="BAJFINANCE") == ["BAJFINANCE.NS", "BAJAJFINANCE.NS"]
+
+
+def test_v322_resolve_order_alias_search_listed_and_user():
+    from core.dma import resolve_closes
+    good = _closes([10.0] * 210)
+    calls = []
+
+    def fetch(sym):
+        calls.append(sym)
+        return good if sym in ok else pd.Series(dtype=float)
+
+    ok = {"BAJFINANCE.NS"}
+    c, used, src = resolve_closes("BAJAJ FINANCE", None, False, None, fetch, searcher=lambda q: [])
+    assert used == "BAJFINANCE.NS" and src == "alias" and len(c) == 210
+    ok = {"XYZCORP.NS"}
+    c, used, src = resolve_closes("XYZ CORPORATION", None, False, None, fetch,
+                                  searcher=lambda q: ["XYZCORP.NS", "XYZCORP.BO"])
+    assert used == "XYZCORP.NS" and src == "search"
+    ok = {"MYTICK.NS", "BAJFINANCE.NS"}
+    c, used, src = resolve_closes("BAJAJ FINANCE", "MYTICK", False, None, fetch, searcher=lambda q: [])
+    assert used == "MYTICK.NS" and src == "Stocks Management"        # the list's ticker wins over the alias
+    calls.clear()
+    c, used, src = resolve_closes("BAJAJ FINANCE", "WRONG", True, None, fetch, searcher=lambda q: ["BAJFINANCE.NS"])
+    assert len(c) == 0 and src == "you" and not any("BAJFINANCE" in x for x in calls)   # user's choice respected
+
+
+def test_v322_job_fills_stock_list_tickers(tmp_path, monkeypatch):
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core import dma_job, store
+    store.save_users(store.add_user(store.load_users(), "Mitul"))
+    store.save_frame("_shared", "stocks", pd.DataFrame({
+        "stock": ["BAJAJ FINANCE", "ASIANPAINTS", "TCS", "NOWHERE LTD"], "sector": ["NBFC", "PAINT", "IT", "X"],
+        "marketcap": ["Large cap", "Large cap", "Large cap", "Small cap"], "ticker": ["", "", "", ""]}))
+    have = {"BAJFINANCE.NS", "ASIANPAINT.NS", "TCS.NS"}
+    fake = lambda s: _closes([100.0] * 220) if s in have else pd.Series(dtype=float)  # noqa: E731
+    summ = dma_job.run(fetcher=fake, pause=0, results_fetcher=lambda s: pd.NaT, searcher=lambda q: [])
+    assert sorted(summ["ok"]) == ["ASIANPAINTS", "BAJAJ FINANCE", "TCS"]
+    assert "NOWHERE LTD" in summ["failed"]
+    sl = store.load_frame("_shared", "stocks").set_index("stock")
+    assert sl.at["BAJAJ FINANCE", "ticker"] == "BAJFINANCE" and sl.at["ASIANPAINTS", "ticker"] == "ASIANPAINT"
+    assert sl.at["TCS", "ticker"] == "TCS" and sl.at["NOWHERE LTD", "ticker"] == ""
+    mk = store.load_frame("_shared", "market_dma").set_index("stock")
+    assert "Not found on NSE/BSE" in mk.at["NOWHERE LTD", "status"]
+    assert mk.at["BAJAJ FINANCE", "symbol_source"] == "alias"
+    # next run starts from the list's ticker (one request, no alias guessing)
+    calls = []
+    def counting(s):
+        calls.append(s)
+        return fake(s)
+    dma_job.run(fetcher=counting, pause=0, results_fetcher=lambda s: pd.NaT, searcher=lambda q: [])
+    assert calls.count("BAJFINANCE.NS") == 1 and "BAJAJFINANCE.NS" not in calls
+
+
+def test_v322_stock_list_upload_ticker_columns():
+    from core.parse import clean_stock_list
+    df, errs, _ = clean_stock_list(pd.DataFrame({"Sector": ["NBFC"], "Stock Name": ["Bajaj Finance"],
+                                                 "Marketcap": ["Large"], "Ticker": ["bajfinance"]}))
+    assert not errs and df["ticker"].iloc[0] == "BAJFINANCE" and df["stock"].iloc[0] == "BAJAJ FINANCE"
+    df, errs, _ = clean_stock_list(pd.DataFrame({"Stock Name": ["Asian Paints"], "Symbol": ["ASIANPAINT"]}))
+    assert not errs and df["stock"].iloc[0] == "ASIAN PAINTS" and df["ticker"].iloc[0] == "ASIANPAINT"
+    df, errs, _ = clean_stock_list(pd.DataFrame({"Symbol": ["TCS"]}))          # Symbol alone is still the name
+    assert not errs and df["stock"].iloc[0] == "TCS" and df["ticker"].iloc[0] == ""
+
+
+def test_v322_blank_note_not_nan():
+    from core.parse import clean_stock_list
+    df, _, _ = clean_stock_list(pd.DataFrame({"Stock Name": ["TCS", "INFY"], "Note": [float("nan"), "core"]}))
+    assert list(df["note"]) == ["", "core"]

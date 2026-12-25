@@ -178,6 +178,18 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.22
+
+- **Tickers found automatically** (fixes "No price history — check the symbol"). Stock names such as
+  BAJAJ FINANCE or ASIANPAINTS are matched to their NSE tickers (BAJFINANCE, ASIANPAINT): the Stocks
+  Management Ticker column first, then a ticker that worked before, a built-in list of common names, the
+  name itself, and finally a Yahoo Finance search (NSE first, then BSE). The ticker that works is saved.
+- **Stocks Management → Ticker column** — one master copy for every user: filled automatically, editable,
+  accepted in uploads (Ticker / NSE Symbol column), with a **Price check** column and a **Find & check
+  tickers** button. A ticker typed in the Investment Book's status list for a listed stock is saved here too.
+- Clearer statuses: "Not found on NSE/BSE — type its ticker in Stocks Management", "newly listed?" for short
+  histories; a "Ticker from" column shows where each ticker came from.
+
 ## What's new in v3.21
 
 - **Investment Book → 200 DMA tracker** now scans for put-selling candidates:

@@ -32,7 +32,7 @@ DMA_CLASSES = ("Equity", "ETF")  # mutual funds, liquid and debt funds have NAVs
 MARKET_COLUMNS = ["stock", "symbol", "last_close", "last_date", "dma200", "pct_vs_dma", "below",
                   "broke_on", "days_below", "dma50", "dma_slope", "dma_trend", "high_52w", "pct_below_high",
                   "days_above", "above_since", "reclaimed", "state", "next_results", "results_source",
-                  "status", "updated_at"]
+                  "symbol_source", "status", "updated_at"]
 
 # Trend of the 200 DMA: its change over the last SLOPE_SESSIONS sessions
 SLOPE_SESSIONS = 20
@@ -58,8 +58,8 @@ Fetcher = Callable[[str], pd.Series]
 # ------------------------------------------------------------------ symbols --
 def default_symbol(stock: str) -> str:
     """'RELIANCE' -> 'RELIANCE.NS'; 'GOLD BEES' -> 'GOLDBEES.NS'."""
-    s = "".join(str(stock or "").upper().split())
-    return f"{s}.NS" if s else ""
+    from .symbols import default_symbol as _d
+    return _d(stock)
 
 
 def _norm_symbol(sym) -> str:
@@ -286,9 +286,43 @@ def normalise_market(df: pd.DataFrame | None) -> pd.DataFrame:
     return out[MARKET_COLUMNS].drop_duplicates(subset=["stock"], keep="last").reset_index(drop=True)
 
 
+def resolve_closes(stock: str, typed: str | None, typed_by_user: bool, remembered: str | None,
+                   fetcher: Fetcher | None = None, searcher=None) -> tuple[pd.Series, str, str]:
+    """Find a ticker with price history for `stock`. Returns (closes, symbol, source) where source is
+    'you' / 'Stocks Management' / 'remembered' / 'alias' / 'name' / 'search'. Empty closes when nothing
+    matched. Network errors propagate (so a rate limit is not mistaken for a wrong name)."""
+    from . import symbols as sy
+
+    if typed_by_user and typed:
+        closes, used = fetch_closes(sy.with_suffix(typed), fetcher)
+        return closes, used, "you"
+    alias = sy.alias_symbol(stock)
+    default = sy.default_symbol(stock)
+    tried: set[str] = set()
+    for sym in sy.candidates(stock, typed, remembered):
+        tried.add(sym)
+        closes, used = fetch_closes(sym, fetcher)
+        if len(closes.dropna()) > 0:
+            src = ("Stocks Management" if typed and sym == sy.with_suffix(typed) else
+                   "remembered" if remembered and sym == sy.with_suffix(remembered) else
+                   "alias" if sym == alias else "name" if sym == default else "search")
+            return closes, used, src
+    try:
+        found = (searcher or sy.yf_search)(stock)
+    except Exception as exc:  # noqa: BLE001 - search is a best-effort fallback
+        log.warning("search %s failed: %s", stock, exc)
+        found = []
+    for sym in [f for f in found if f.upper() not in tried][:3]:
+        closes, used = fetch_closes(sym.upper(), fetcher)
+        if len(closes.dropna()) > 0:
+            return closes, used, "search"
+    return pd.Series(dtype=float), default, ""
+
+
 def refresh(stocks: list[str], market: pd.DataFrame | None, fetcher: Fetcher | None = None,
             pause: float = 0.6, now: dt.datetime | None = None,
-            results_fetcher: Callable[[str], pd.Timestamp] | None = None) -> tuple[pd.DataFrame, dict]:
+            results_fetcher: Callable[[str], pd.Timestamp] | None = None,
+            tickers: dict | None = None, searcher=None) -> tuple[pd.DataFrame, dict]:
     """Fetch and compute the 200 DMA for `stocks`. Returns the updated market frame and a summary
     {ok: [...], failed: {stock: reason}, skipped: [...]}. Rows for stocks not in `stocks` are kept."""
     mk = normalise_market(market).set_index("stock")
@@ -297,31 +331,44 @@ def refresh(stocks: list[str], market: pd.DataFrame | None, fetcher: Fetcher | N
     for i, stock in enumerate(sorted({str(s).strip().upper() for s in stocks if str(s).strip()})):
         if stock not in mk.index:
             mk.loc[stock] = pd.Series({c: pd.NA for c in MARKET_COLUMNS if c != "stock"})
-        sym = mk.at[stock, "symbol"]
-        sym = _norm_symbol(sym) if isinstance(sym, str) and sym.strip() else default_symbol(stock)
-        mk.at[stock, "symbol"] = sym
-        if sym in SKIP_SYMBOLS or not sym:
+        row_sym = mk.at[stock, "symbol"]
+        row_sym = _norm_symbol(row_sym) if isinstance(row_sym, str) and row_sym.strip() else ""
+        row_src = str(mk.at[stock, "symbol_source"]) if pd.notna(mk.at[stock, "symbol_source"]) else ""
+        if row_sym in SKIP_SYMBOLS and row_sym:
             mk.at[stock, "status"] = "Skipped (no symbol)"
             summary["skipped"].append(stock)
             continue
+        by_user = row_src == "you" and bool(row_sym)
+        listed = str((tickers or {}).get(stock) or "").strip().upper()
+        if listed in SKIP_SYMBOLS and listed:
+            mk.at[stock, "status"] = "Skipped (no symbol)"
+            summary["skipped"].append(stock)
+            continue
+        typed = row_sym if by_user else (listed or None)
+        remembered = row_sym if (row_sym and not by_user and str(mk.at[stock, "status"]) == "OK") else None
         if i and pause > 0:
             time.sleep(pause)   # be gentle with the data source
         try:
-            closes, used = fetch_closes(sym, fetcher)
+            closes, used, src = resolve_closes(stock, typed, by_user, remembered, fetcher, searcher)
         except Exception as exc:  # noqa: BLE001
             mk.at[stock, "status"] = f"Fetch failed: {str(exc)[:80]}"
             summary["failed"][stock] = str(exc)[:120]
             continue
+        mk.at[stock, "symbol"] = used
         res = compute_dma(closes)
         if res is None:
-            reason = "No price history" if closes is None or len(closes) == 0 else \
-                f"Only {len(closes.dropna())} days of prices (need {WINDOW})"
-            mk.at[stock, "status"] = f"{reason} — check the symbol"
+            if closes is None or len(closes.dropna()) == 0:
+                reason = ("No prices for your ticker — check it" if by_user else
+                          "Not found on NSE/BSE — type its ticker in Stocks Management")
+            else:
+                reason = f"Only {len(closes.dropna())} days of prices (need {WINDOW}) — newly listed?"
+            mk.at[stock, "status"] = reason
             summary["failed"][stock] = reason
             continue
         for k, v in res.items():
             mk.at[stock, k] = v
         mk.at[stock, "symbol"] = used
+        mk.at[stock, "symbol_source"] = "you" if by_user else src
         mk.at[stock, "status"] = "OK"
         # next results date: keep a date the user typed; otherwise try Yahoo's calendar
         if str(mk.at[stock, "results_source"]) != "you":
@@ -382,6 +429,29 @@ def broken_table(held: pd.DataFrame, market: pd.DataFrame) -> pd.DataFrame:
     return m.sort_values("pct_vs_dma")[cols].reset_index(drop=True)
 
 
+def listed_tickers(stocks_list: pd.DataFrame | None) -> dict[str, str]:
+    """{STOCK NAME: ticker} from the Stocks Management "ticker" column (blank tickers left out)."""
+    if stocks_list is None or stocks_list.empty or "ticker" not in stocks_list.columns:
+        return {}
+    out = {}
+    for name, tk in zip(stocks_list["stock"], stocks_list["ticker"]):
+        tk = str(tk or "").strip().upper()
+        if tk and tk not in {"NAN", "NONE", "<NA>"}:
+            out[str(name).strip().upper()] = tk
+    return out
+
+
+def verify_universe(stocks_list: pd.DataFrame | None) -> list[str]:
+    """Stocks Management rows worth a price check: equities (with a market cap) and ETFs."""
+    if stocks_list is None or stocks_list.empty or "stock" not in stocks_list.columns:
+        return []
+    cap = stocks_list.get("marketcap", pd.Series("", index=stocks_list.index)).astype(str).str.lower()
+    sector = stocks_list.get("sector", pd.Series("", index=stocks_list.index)).astype(str).str.upper()
+    name = stocks_list["stock"].astype(str).str.upper()
+    keep = cap.str.contains("cap", na=False) | sector.str.contains("ETF") | name.str.contains("BEES|ETF")
+    return sorted({n.strip() for n in name[keep] if n.strip()})
+
+
 def watch_universe(stocks_list: pd.DataFrame | None) -> list[str]:
     """Stocks Management entries with a market cap (large/mid/small cap equities) — put candidates
     you may not hold yet. Indices, ETFs and funds have no market cap and are left out."""
@@ -410,5 +480,5 @@ def scan_table(stocks: list[str], market: pd.DataFrame, held: pd.DataFrame | Non
 
 
 __all__ = ["WINDOW", "MARKET_COLUMNS", "STATE_BEST", "STATE_RECLAIM", "STATE_ADVICE", "stock_state", "put_ready",
-           "watch_universe", "scan_table", "yf_results_date", "default_symbol", "compute_dma", "fetch_closes", "yf_fetcher",
+           "watch_universe", "scan_table", "yf_results_date", "resolve_closes", "listed_tickers", "default_symbol", "compute_dma", "fetch_closes", "yf_fetcher",
            "held_stocks", "normalise_market", "refresh", "apply_to_entries", "broken_table"]

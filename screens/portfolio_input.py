@@ -1062,16 +1062,18 @@ def _dma_section() -> None:
     # ---------------- status of everything tracked: symbols and results dates
     tracked = sorted(set(held["stock"]) | set(watch))
     with st.expander(f"200 DMA status — all {len(tracked)} tracked stock(s), ticker symbols and results dates"):
-        st.caption("Each stock is looked up on NSE as SYMBOL.NS (then BSE as .BO). If a stock shows **check the "
-                   "symbol** or **Fetch failed**, type its exchange ticker (e.g. GOLDBEES, M&M, 500325.BO); type "
-                   "**-** to stop fetching it. **Next results** is filled from Yahoo where it publishes one (often an "
-                   "estimate) — type the confirmed date to keep yours. Press Save to keep changes.")
+        st.caption("Tickers are found automatically: the Stocks Management Ticker column first, then common names "
+                   "(BAJAJ FINANCE → BAJFINANCE), then the name itself, then a Yahoo search — and the one that works is "
+                   "saved to Stocks Management for every user. If a stock still shows **Not found**, type its NSE "
+                   "ticker (e.g. ASIANPAINT, M&M) or BSE code (500325.BO); **-** stops fetching it. **Next results** "
+                   "comes from Yahoo where published (often an estimate) — type the confirmed date to keep yours.")
         sym = market.set_index("stock")
         status = pd.DataFrame({"stock": tracked})
         status["held"] = status["stock"].map(held.set_index("stock")["qty"] if not held.empty else {})
         status["symbol"] = status["stock"].map(lambda x: sym["symbol"].get(x) if x in sym.index and
                                                isinstance(sym["symbol"].get(x), str) else _dma.default_symbol(x))
-        for c in ("last_close", "dma200", "pct_vs_dma", "dma_trend", "pct_below_high", "state", "status"):
+        for c in ("symbol_source", "last_close", "dma200", "pct_vs_dma", "dma_trend", "pct_below_high", "state",
+                  "status"):
             status[c] = status["stock"].map(lambda x, c=c: sym[c].get(x) if x in sym.index else None)
         status["next_results"] = pd.to_datetime(status["stock"].map(
             lambda x: sym["next_results"].get(x) if x in sym.index else None), errors="coerce")
@@ -1088,6 +1090,9 @@ def _dma_section() -> None:
                 "held": st.column_config.NumberColumn("Held", format="%.0f"),
                 "symbol": st.column_config.TextColumn("Ticker symbol", help="NSE ticker (RELIANCE or RELIANCE.NS), "
                                                                             "BSE as 500325.BO, or - to skip."),
+                "symbol_source": st.column_config.TextColumn(
+                    "Ticker from", help="you · Stocks Management · alias (common name) · name · search (Yahoo) · "
+                                        "remembered (found on an earlier day)"),
                 "last_close": st.column_config.NumberColumn("Last close", format="%.2f"),
                 "dma200": st.column_config.NumberColumn("200 DMA", format="%.2f"),
                 "pct_vs_dma": st.column_config.NumberColumn("% vs DMA", format="%.2f"),
@@ -1102,6 +1107,12 @@ def _dma_section() -> None:
         )
         if st.button("Save symbols and results dates", key="dma_symbols_save"):
             mk = market.set_index("stock")
+            stock_list = store.load_frame("_shared", "stocks")
+            listed = set(stock_list["stock"].astype(str).str.strip().str.upper()) \
+                if stock_list is not None and not stock_list.empty else set()
+            if stock_list is not None and "ticker" not in stock_list.columns:
+                stock_list = stock_list.assign(ticker="")
+            list_changed = False
             changed = 0
             for _, r in s_edit.iterrows():
                 stk = r["stock"]
@@ -1112,7 +1123,15 @@ def _dma_section() -> None:
                 old_sym = str(mk.at[stk, "symbol"] or "") if pd.notna(mk.at[stk, "symbol"]) else ""
                 if new_sym and new_sym != old_sym:
                     mk.at[stk, "symbol"] = new_sym
-                    mk.at[stk, "status"] = "Symbol changed — fetch to update"
+                    mk.at[stk, "status"] = "Ticker changed — fetch to update"
+                    if stk in listed:
+                        # one master copy for everyone: the Stocks Management Ticker column
+                        rows = stock_list["stock"].astype(str).str.strip().str.upper() == stk
+                        stock_list.loc[rows, "ticker"] = new_sym[:-3] if new_sym.endswith(".NS") else new_sym
+                        mk.at[stk, "symbol_source"] = ""
+                        list_changed = True
+                    else:
+                        mk.at[stk, "symbol_source"] = "you"
                     changed += 1
                 new_nr = pd.to_datetime(r["next_results"], errors="coerce")
                 old_nr = pd.to_datetime(mk.at[stk, "next_results"], errors="coerce")
@@ -1122,6 +1141,9 @@ def _dma_section() -> None:
                     changed += 1
             if changed:
                 store.save_frame("_shared", "market_dma", _dma.normalise_market(mk.reset_index()))
+                if list_changed:
+                    store.save_frame("_shared", "stocks", stock_list)
+                    state.bump("stocks_version")
                 st.session_state["investbook_flash"] = [f"Saved {changed} change(s). Press Fetch now to refresh "
                                                         "any changed symbols."]
                 st.rerun()
