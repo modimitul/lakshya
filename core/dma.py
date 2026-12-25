@@ -32,7 +32,12 @@ DMA_CLASSES = ("Equity", "ETF")  # mutual funds, liquid and debt funds have NAVs
 MARKET_COLUMNS = ["stock", "symbol", "last_close", "last_date", "dma200", "pct_vs_dma", "below",
                   "broke_on", "days_below", "dma50", "dma_slope", "dma_trend", "high_52w", "pct_below_high",
                   "days_above", "above_since", "reclaimed", "state", "next_results", "results_source",
-                  "symbol_source", "status", "updated_at"]
+                  "symbol_source", "status", "updated_at",
+                  # daily candles (latest session) and streaks
+                  "candle_date", "day_open", "day_high", "day_low", "prev_high", "prev_low",
+                  "red_streak", "green_streak", "streak_change_pct", "low_break_days", "high_break_days",
+                  # current market price (separate quick fetch)
+                  "cmp", "cmp_time"]
 
 # Trend of the 200 DMA: its change over the last SLOPE_SESSIONS sessions
 SLOPE_SESSIONS = 20
@@ -177,10 +182,16 @@ STATE_ADVICE = {
 }
 
 
-def put_ready(row, today: dt.date | None = None) -> str:
+NOT_FNO = "Not in F&O"
+
+
+def put_ready(row, today: dt.date | None = None, fno: set | None = None) -> str:
     """Scan verdict from the automatable checklist points: trend + location (the state) and the
-    calendar (no results inside a monthly expiry). Strike, option prices, business and size are
-    still yours to check."""
+    calendar (no results inside a monthly expiry). Only F&O stocks can have a put sold on them, so
+    when `fno` is given, stocks outside it are "Not in F&O". Strike, option prices, business and size
+    are still yours to check."""
+    if fno is not None and str(row.get("stock") or "").strip().upper() not in fno:
+        return NOT_FNO
     state = str(row.get("state") or "")
     if state not in (STATE_BEST, STATE_RECLAIM):
         return "—"
@@ -194,14 +205,75 @@ def put_ready(row, today: dt.date | None = None) -> str:
 
 
 # ----------------------------------------------------------------- fetching --
-def yf_fetcher(symbol: str) -> pd.Series:
-    """Daily closes for one ticker from Yahoo Finance (raises on network/rate-limit errors)."""
+def _closes(data) -> pd.Series:
+    """Close prices from a fetcher result (a Close series, or an OHLC frame)."""
+    if data is None:
+        return pd.Series(dtype=float)
+    if isinstance(data, pd.DataFrame):
+        return data["Close"] if "Close" in data.columns else pd.Series(dtype=float)
+    return data
+
+
+def yf_fetcher(symbol: str, period: str = HISTORY_PERIOD) -> pd.DataFrame:
+    """Daily candles (Open/High/Low/Close) for one ticker from Yahoo Finance (raises on network or
+    rate-limit errors)."""
     import yfinance as yf
 
-    hist = yf.Ticker(symbol).history(period=HISTORY_PERIOD, interval="1d", auto_adjust=False)
+    hist = yf.Ticker(symbol).history(period=period, interval="1d", auto_adjust=False)
     if hist is None or hist.empty or "Close" not in hist.columns:
-        return pd.Series(dtype=float)
-    return hist["Close"]
+        return pd.DataFrame(columns=["Open", "High", "Low", "Close"])
+    return hist[[c for c in ("Open", "High", "Low", "Close") if c in hist.columns]]
+
+
+def yf_quote_fetcher(symbol: str) -> pd.DataFrame:
+    """The last few daily candles; during market hours the latest one is today's, so its close is the
+    current price (Yahoo's NSE quotes can be delayed by about 15 minutes)."""
+    return yf_fetcher(symbol, period="5d")
+
+
+def compute_candles(ohlc) -> dict:
+    """Streaks from daily candles, counted back from the latest session:
+    red/green = consecutive candles closing below/above their open; low/high breaks = consecutive
+    sessions whose low/high went under/over the previous session's low/high."""
+    out = {c: float("nan") for c in ("day_open", "day_high", "day_low", "prev_high", "prev_low",
+                                     "streak_change_pct")}
+    out.update({"candle_date": pd.NaT, "red_streak": float("nan"), "green_streak": float("nan"),
+                "low_break_days": float("nan"), "high_break_days": float("nan")})
+    if not isinstance(ohlc, pd.DataFrame) or not {"Open", "High", "Low", "Close"} <= set(ohlc.columns):
+        return out
+    d = ohlc[["Open", "High", "Low", "Close"]].apply(pd.to_numeric, errors="coerce").dropna()
+    if d.empty:
+        return out
+    d = d.sort_index()
+
+    def run(flags: list[bool]) -> int:
+        n = 0
+        for f in reversed(flags):
+            if not f:
+                break
+            n += 1
+        return n
+
+    red = run((d["Close"] < d["Open"]).tolist())
+    green = run((d["Close"] > d["Open"]).tolist())
+    lows = run((d["Low"] < d["Low"].shift(1)).iloc[1:].tolist()) if len(d) > 1 else 0
+    highs = run((d["High"] > d["High"].shift(1)).iloc[1:].tolist()) if len(d) > 1 else 0
+    streak = red or green
+    if streak and len(d) > streak:
+        before = float(d["Close"].iloc[-1 - streak])
+        out["streak_change_pct"] = round((float(d["Close"].iloc[-1]) / before - 1) * 100, 2) if before else float("nan")
+    last = d.iloc[-1]
+    out.update({
+        "candle_date": pd.Timestamp(d.index[-1]).tz_localize(None).normalize()
+        if getattr(d.index[-1], "tzinfo", None) else pd.Timestamp(d.index[-1]).normalize(),
+        "day_open": round(float(last["Open"]), 2), "day_high": round(float(last["High"]), 2),
+        "day_low": round(float(last["Low"]), 2),
+        "prev_high": round(float(d["High"].iloc[-2]), 2) if len(d) > 1 else float("nan"),
+        "prev_low": round(float(d["Low"].iloc[-2]), 2) if len(d) > 1 else float("nan"),
+        "red_streak": int(red), "green_streak": int(green),
+        "low_break_days": int(lows), "high_break_days": int(highs),
+    })
+    return out
 
 
 def yf_results_date(symbol: str) -> pd.Timestamp:
@@ -221,8 +293,9 @@ def yf_results_date(symbol: str) -> pd.Timestamp:
 
 def fetch_closes(symbol: str, fetcher: Fetcher | None = None, retries: int = 3,
                  backoff: float = 2.0) -> tuple[pd.Series, str]:
-    """Closes for `symbol`, retrying transient errors with exponential backoff. An empty result for
-    an `.NS` symbol is retried once as `.BO`. Returns (closes, symbol actually used)."""
+    """Prices for `symbol` (a Close series or an OHLC frame, as the fetcher returns them), retrying
+    transient errors with exponential backoff. An empty result for an `.NS` symbol is retried once as
+    `.BO`. Returns (prices, symbol actually used)."""
     fetcher = fetcher or yf_fetcher
     candidates = [symbol]
     if symbol.endswith(".NS"):
@@ -241,7 +314,7 @@ def fetch_closes(symbol: str, fetcher: Fetcher | None = None, retries: int = 3,
                     time.sleep(wait)
         else:
             continue  # all attempts raised: try the next candidate
-        if closes is not None and len(closes.dropna()) > 0:
+        if closes is not None and len(_closes(closes).dropna()) > 0:
             return closes, sym
     if last_err is not None:
         raise last_err
@@ -302,7 +375,7 @@ def resolve_closes(stock: str, typed: str | None, typed_by_user: bool, remembere
     for sym in sy.candidates(stock, typed, remembered):
         tried.add(sym)
         closes, used = fetch_closes(sym, fetcher)
-        if len(closes.dropna()) > 0:
+        if len(_closes(closes).dropna()) > 0:
             src = ("Stocks Management" if typed and sym == sy.with_suffix(typed) else
                    "remembered" if remembered and sym == sy.with_suffix(remembered) else
                    "alias" if sym == alias else "name" if sym == default else "search")
@@ -314,7 +387,7 @@ def resolve_closes(stock: str, typed: str | None, typed_by_user: bool, remembere
         found = []
     for sym in [f for f in found if f.upper() not in tried][:3]:
         closes, used = fetch_closes(sym.upper(), fetcher)
-        if len(closes.dropna()) > 0:
+        if len(_closes(closes).dropna()) > 0:
             return closes, used, "search"
     return pd.Series(dtype=float), default, ""
 
@@ -349,21 +422,30 @@ def refresh(stocks: list[str], market: pd.DataFrame | None, fetcher: Fetcher | N
         if i and pause > 0:
             time.sleep(pause)   # be gentle with the data source
         try:
-            closes, used, src = resolve_closes(stock, typed, by_user, remembered, fetcher, searcher)
+            data, used, src = resolve_closes(stock, typed, by_user, remembered, fetcher, searcher)
         except Exception as exc:  # noqa: BLE001
             mk.at[stock, "status"] = f"Fetch failed: {str(exc)[:80]}"
             summary["failed"][stock] = str(exc)[:120]
             continue
+        closes = _closes(data)
         mk.at[stock, "symbol"] = used
+        if len(closes.dropna()) > 0:
+            # prices found: the ticker is right even if the history is too short for a 200 DMA
+            mk.at[stock, "symbol_source"] = "you" if by_user else src
+            for k, v in compute_candles(data).items():
+                mk.at[stock, k] = v
+            mk.at[stock, "updated_at"] = pd.Timestamp(now)
         res = compute_dma(closes)
         if res is None:
-            if closes is None or len(closes.dropna()) == 0:
+            if len(closes.dropna()) == 0:
                 reason = ("No prices for your ticker — check it" if by_user else
                           "Not found on NSE/BSE — type its ticker in Stocks Management")
+                summary["failed"][stock] = reason
             else:
-                reason = f"Only {len(closes.dropna())} days of prices (need {WINDOW}) — newly listed?"
+                reason = (f"Listed recently: {len(closes.dropna())} days of prices, a 200 DMA needs {WINDOW}")
+                mk.at[stock, "last_close"] = round(float(closes.dropna().iloc[-1]), 2)
+                summary.setdefault("short", []).append(stock)
             mk.at[stock, "status"] = reason
-            summary["failed"][stock] = reason
             continue
         for k, v in res.items():
             mk.at[stock, k] = v
@@ -442,14 +524,10 @@ def listed_tickers(stocks_list: pd.DataFrame | None) -> dict[str, str]:
 
 
 def verify_universe(stocks_list: pd.DataFrame | None) -> list[str]:
-    """Stocks Management rows worth a price check: equities (with a market cap) and ETFs."""
+    """Every Stocks Management row gets a ticker check (equities, ETFs, indices, funds)."""
     if stocks_list is None or stocks_list.empty or "stock" not in stocks_list.columns:
         return []
-    cap = stocks_list.get("marketcap", pd.Series("", index=stocks_list.index)).astype(str).str.lower()
-    sector = stocks_list.get("sector", pd.Series("", index=stocks_list.index)).astype(str).str.upper()
-    name = stocks_list["stock"].astype(str).str.upper()
-    keep = cap.str.contains("cap", na=False) | sector.str.contains("ETF") | name.str.contains("BEES|ETF")
-    return sorted({n.strip() for n in name[keep] if n.strip()})
+    return sorted({str(n).strip().upper() for n in stocks_list["stock"] if str(n).strip()})
 
 
 def watch_universe(stocks_list: pd.DataFrame | None) -> list[str]:
@@ -462,8 +540,102 @@ def watch_universe(stocks_list: pd.DataFrame | None) -> list[str]:
     return sorted({str(x).strip().upper() for x in stocks_list.loc[keep, "stock"] if str(x).strip()})
 
 
+def fno_stocks(stocks_list: pd.DataFrame | None, trades_frames: list | None = None) -> set[str]:
+    """Stocks with futures & options: ticked F&O in Stocks Management, plus every underlying that
+    appears in a futures or options trade in any Trading Book."""
+    out: set[str] = set()
+    if stocks_list is not None and not stocks_list.empty and "fno" in stocks_list.columns:
+        flag = stocks_list["fno"].map(lambda v: str(v).strip().lower() in ("true", "yes", "y", "1", "✓"))
+        out |= {str(x).strip().upper() for x in stocks_list.loc[flag, "stock"]}
+    from .categories import trade_category
+    for tr in trades_frames or []:
+        if tr is None or tr.empty or "stock" not in tr.columns or "type" not in tr.columns:
+            continue
+        cat = tr.apply(trade_category, axis=1)
+        out |= {str(x).strip().upper() for x in tr.loc[cat == "Futures & Options", "stock"] if str(x).strip()}
+    return out
+
+
+def large_caps(stocks_list: pd.DataFrame | None) -> set[str]:
+    """Stocks marked Large cap in Stocks Management."""
+    if stocks_list is None or stocks_list.empty or "marketcap" not in stocks_list.columns:
+        return set()
+    cap = stocks_list["marketcap"].astype(str).str.lower()
+    return {str(x).strip().upper() for x in stocks_list.loc[cap.str.contains("large", na=False), "stock"]}
+
+
+def fetch_cmp(stocks: list[str], market: pd.DataFrame | None, tickers: dict | None = None,
+              fetcher: Fetcher | None = None, searcher=None, pause: float = 0.3,
+              now: dt.datetime | None = None) -> tuple[pd.DataFrame, dict]:
+    """Current market price for `stocks` (latest daily candle's close). Uses the ticker already
+    found for each stock, otherwise resolves it like the daily job."""
+    mk = normalise_market(market).set_index("stock")
+    now = now or dt.datetime.now()
+    summary: dict = {"ok": [], "failed": {}}
+    for i, stock in enumerate(sorted({str(x).strip().upper() for x in stocks if str(x).strip()})):
+        if stock not in mk.index:
+            mk.loc[stock] = pd.Series({c: pd.NA for c in MARKET_COLUMNS if c != "stock"})
+        row_sym = mk.at[stock, "symbol"] if isinstance(mk.at[stock, "symbol"], str) else ""
+        known = bool(row_sym) and pd.notna(mk.at[stock, "symbol_source"]) and str(mk.at[stock, "symbol_source"]) != ""
+        by_user = str(mk.at[stock, "symbol_source"]) == "you"
+        typed = row_sym if by_user else (str((tickers or {}).get(stock) or "") or None)
+        if i and pause > 0:
+            time.sleep(pause)
+        try:
+            data, used, _src = resolve_closes(stock, typed, by_user, row_sym if known else None,
+                                              fetcher or yf_quote_fetcher, searcher)
+        except Exception as exc:  # noqa: BLE001
+            summary["failed"][stock] = str(exc)[:120]
+            continue
+        c = _closes(data).dropna()
+        if c.empty:
+            summary["failed"][stock] = "no price"
+            continue
+        mk.at[stock, "cmp"] = round(float(c.iloc[-1]), 2)
+        mk.at[stock, "cmp_time"] = pd.Timestamp(now)
+        if not known:
+            mk.at[stock, "symbol"] = used
+        summary["ok"].append(stock)
+    return mk.reset_index()[MARKET_COLUMNS], summary
+
+
+EXIT_DRAWDOWN_PCT = 25.0     # PDF: down 25–30% from cost -> re-read the thesis
+RESULTS_WAIT_DAYS = 14
+
+
+def suggestion(row, avg_cost: float, price: float, today: dt.date | None = None) -> tuple[str, str]:
+    """Mechanical Hold / Exit / Buy signal from the price trend and the results calendar.
+    `row` is the stock's market row (state, trend, next results). Not advice: business and thesis
+    checks (exit signals, fall type) are the owner's."""
+    today = today or dt.date.today()
+    state = str(row.get("state") or "") if row is not None else ""
+    if not state:
+        return "Hold", "No 200 DMA data yet — fetch prices"
+    dd = (1 - price / avg_cost) * 100 if avg_cost and price and pd.notna(price) else 0.0
+    nr = pd.to_datetime(row.get("next_results"), errors="coerce")
+    days_to_results = (nr.date() - today).days if pd.notna(nr) else None
+    if state == STATE_BELOW_FALLING and dd >= EXIT_DRAWDOWN_PCT:
+        return "Exit", (f"Below a falling 200 DMA and {dd:.0f}% under cost — re-read the thesis; trim a third "
+                        "to a half if any exit signal fired")
+    if state in (STATE_BELOW_FALLING, STATE_BELOW):
+        return "Hold", ("Below a falling 200 DMA — no adds; re-read the thesis" if state == STATE_BELOW_FALLING
+                        else "Below the 200 DMA — add only after two closes back above")
+    if state in (STATE_BEST, STATE_RECLAIM):
+        if days_to_results is not None and 0 <= days_to_results <= RESULTS_WAIT_DAYS:
+            return "Hold", f"Trend is fine but results in {days_to_results} day(s) — decide after the numbers"
+        return "Buy", ("Pullback in an uptrend (5–12% off the high, above a rising 200 DMA)" if state == STATE_BEST
+                       else "Just back above the 200 DMA after a base")
+    if state == STATE_HIGH:
+        return "Hold", "At or near the 52-week high — don't chase"
+    if state == STATE_FIRST_CLOSE:
+        return "Hold", "One close back above the 200 DMA — wait for a second"
+    if state == STATE_ABOVE_FALLING:
+        return "Hold", "Above a still-falling 200 DMA — wait for it to flatten"
+    return "Hold", "Above the 200 DMA but well off the high — check support before adding"
+
+
 def scan_table(stocks: list[str], market: pd.DataFrame, held: pd.DataFrame | None = None,
-               today: dt.date | None = None) -> pd.DataFrame:
+               today: dt.date | None = None, fno: set | None = None) -> pd.DataFrame:
     """Every fetched stock in `stocks` with its state, put-ready verdict and held quantity."""
     mk = normalise_market(market)
     mk = mk[(mk["status"].astype(str) == "OK") & mk["stock"].isin([str(x).upper() for x in stocks])].copy()
@@ -475,10 +647,11 @@ def scan_table(stocks: list[str], market: pd.DataFrame, held: pd.DataFrame | Non
     missing = mk["state"].isna() | (mk["state"].astype(str).isin(["", "<NA>", "nan"]))
     if missing.any():
         mk.loc[missing, "state"] = [stock_state(r) for r in mk.loc[missing].to_dict("records")]
-    mk["put_ready"] = [put_ready(r, today) for r in mk.to_dict("records")]
+    mk["put_ready"] = [put_ready(r, today, fno) for r in mk.to_dict("records")]
     return mk.reset_index(drop=True)
 
 
-__all__ = ["WINDOW", "MARKET_COLUMNS", "STATE_BEST", "STATE_RECLAIM", "STATE_ADVICE", "stock_state", "put_ready",
+__all__ = ["NOT_FNO", "fno_stocks", "large_caps", "fetch_cmp", "suggestion", "compute_candles",
+           "yf_quote_fetcher", "WINDOW", "MARKET_COLUMNS", "STATE_BEST", "STATE_RECLAIM", "STATE_ADVICE", "stock_state", "put_ready",
            "watch_universe", "scan_table", "yf_results_date", "resolve_closes", "listed_tickers", "default_symbol", "compute_dma", "fetch_closes", "yf_fetcher",
            "held_stocks", "normalise_market", "refresh", "apply_to_entries", "broken_table"]

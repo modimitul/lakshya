@@ -63,6 +63,14 @@ _ALIASES = {
     "VEDANTA": "VEDL", "HINDALCOINDUSTRIES": "HINDALCO",
     "GOLDBEES": "GOLDBEES", "SILVERBEES": "SILVERBEES", "NIFTYBEES": "NIFTYBEES", "ITBEES": "ITBEES",
     "LIQUIDBEES": "LIQUIDBEES", "BANKBEES": "BANKBEES", "JUNIORBEES": "JUNIORBEES",
+    # newer listings
+    "JIOFINANCE": "JIOFIN", "JIOFINANCIAL": "JIOFIN", "JIOFINANCIALSERVICES": "JIOFIN", "JIOFIN": "JIOFIN",
+    "JIOPLATFORM": "JPL", "JIOPLATFORMS": "JPL",
+    "HDBFINANCE": "HDBFS", "HDBFINANCIAL": "HDBFS", "HDBFINANCIALSERVICES": "HDBFS", "HDBFS": "HDBFS",
+    # indices (Yahoo index tickers keep their own form)
+    "NIFTY": "^NSEI", "NIFTY50": "^NSEI", "BANKNIFTY": "^NSEBANK", "NIFTYBANK": "^NSEBANK",
+    "SENSEX": "^BSESN", "FINNIFTY": "NIFTY_FIN_SERVICE.NS", "NIFTYFINSERVICE": "NIFTY_FIN_SERVICE.NS",
+    "MIDCPNIFTY": "NIFTY_MID_SELECT.NS", "NIFTYMIDSELECT": "NIFTY_MID_SELECT.NS",
 }
 
 _DROP_WORDS = re.compile(r"\b(LTD|LIMITED|THE)\b")
@@ -77,7 +85,7 @@ def with_suffix(symbol: str) -> str:
     s = str(symbol or "").strip().upper()
     if not s or s in {"-", "SKIP", "NONE"}:
         return s
-    return s if "." in s else f"{s}.NS"
+    return s if ("." in s or s.startswith("^")) else f"{s}.NS"
 
 
 def default_symbol(name: str) -> str:
@@ -92,13 +100,24 @@ def alias_symbol(name: str) -> str | None:
 
 
 def yf_search(query: str) -> list[str]:
-    """Ticker candidates from Yahoo Finance search, NSE first, then BSE."""
+    """Ticker candidates from Yahoo Finance search, NSE first, then BSE. Tries the name as typed,
+    then with "Ltd" and "India" added, so short names like "HDB FINANCE" still match."""
     import yfinance as yf
 
-    res = yf.Search(query, max_results=8, news_count=0, lists_count=0, include_cb=False,
-                    enable_fuzzy_query=True, recommended=0, raise_errors=False)
-    syms = [str(q.get("symbol") or "") for q in (res.quotes or [])
-            if str(q.get("quoteType") or "EQUITY").upper() in ("EQUITY", "ETF", "MUTUALFUND", "")]
+    syms: list[str] = []
+    for q in (query, f"{query} Ltd", f"{query} India"):
+        try:
+            res = yf.Search(q, max_results=8, news_count=0, lists_count=0, include_cb=False,
+                            enable_fuzzy_query=True, recommended=0, raise_errors=False)
+        except Exception:  # noqa: BLE001
+            continue
+        for item in (res.quotes or []):
+            sym = str(item.get("symbol") or "")
+            if str(item.get("quoteType") or "EQUITY").upper() in ("EQUITY", "ETF", "MUTUALFUND", "INDEX", "") \
+                    and sym and sym not in syms:
+                syms.append(sym)
+        if any(x.upper().endswith((".NS", ".BO")) for x in syms):
+            break
     nse = [s for s in syms if s.upper().endswith(".NS")]
     bse = [s for s in syms if s.upper().endswith(".BO")]
     return nse + bse

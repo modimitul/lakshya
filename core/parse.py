@@ -907,6 +907,7 @@ _STOCKLIST_ALIASES = {
     "note": "note", "notes": "note", "remark": "note", "remarks": "note",
     "ticker": "ticker", "ticker symbol": "ticker", "nse symbol": "ticker", "nse code": "ticker",
     "nse ticker": "ticker", "yahoo symbol": "ticker", "bse code": "ticker",
+    "f&o": "fno", "fno": "fno", "f & o": "fno", "f&o stock": "fno", "derivatives": "fno", "in f&o": "fno",
 }
 
 
@@ -963,6 +964,8 @@ def clean_stock_list(frame: pd.DataFrame):
     out["note"] = (frame[cols["note"]].map(
         lambda v: "" if v is None or str(v).strip().lower() in ("nan", "none", "<na>") else str(v).strip())
         if "note" in cols else "")
+    out["fno"] = (frame[cols["fno"]].map(lambda v: str(v).strip().lower() in ("yes", "y", "true", "1", "✓", "x"))
+                  if "fno" in cols else False)
     out["ticker"] = (frame[cols["ticker"]].map(
         lambda v: "" if v is None or str(v).strip().lower() in ("nan", "none") else str(v).strip().upper())
         if "ticker" in cols else "")
@@ -984,6 +987,7 @@ def stocklist_template_bytes() -> bytes:
         "Stock Name": ["NIFTY", "TCS", "HDFC BANK", "SRF"],
         "Marketcap": ["", "Large cap", "Large cap", "Mid cap"],
         "Ticker": ["", "TCS", "HDFCBANK", "SRF"],
+        "F&O": ["Yes", "Yes", "Yes", "Yes"],
     })
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:

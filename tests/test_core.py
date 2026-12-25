@@ -1286,3 +1286,86 @@ def test_v322_blank_note_not_nan():
     from core.parse import clean_stock_list
     df, _, _ = clean_stock_list(pd.DataFrame({"Stock Name": ["TCS", "INFY"], "Note": [float("nan"), "core"]}))
     assert list(df["note"]) == ["", "core"]
+
+
+# ------------------------------------------------------------------ v3.23 ----
+def _ohlc(closes, opens=None, highs=None, lows=None, end="2026-12-24"):
+    idx = pd.bdate_range(end=end, periods=len(closes))
+    c = pd.Series(closes, index=idx, dtype=float)
+    o = pd.Series(opens if opens is not None else closes, index=idx, dtype=float)
+    h = pd.Series(highs if highs is not None else [max(a, b) + 1 for a, b in zip(o, c)], index=idx, dtype=float)
+    lo = pd.Series(lows if lows is not None else [min(a, b) - 1 for a, b in zip(o, c)], index=idx, dtype=float)
+    return pd.DataFrame({"Open": o, "High": h, "Low": lo, "Close": c})
+
+
+def test_v323_candle_streaks_and_breaks():
+    from core.dma import compute_candles
+    # 12 flat days, then 8 red candles each opening above where it closes and making lower lows
+    base_c = [100.0] * 12
+    reds_c = [99.0 - i for i in range(8)]
+    closes = base_c + reds_c
+    opens = base_c + [c + 0.5 for c in reds_c]
+    lows = [99.0] * 12 + [c - 0.3 for c in reds_c]
+    highs = [101.0] * 12 + [o + 0.2 for o in opens[12:]]
+    r = compute_candles(_ohlc(closes, opens, highs, lows))
+    assert r["red_streak"] == 8 and r["green_streak"] == 0
+    assert r["low_break_days"] == 8 and r["high_break_days"] == 0
+    assert r["streak_change_pct"] == round((92.0 / 100.0 - 1) * 100, 2)
+    assert r["day_low"] == round(92.0 - 0.3, 2) and r["prev_low"] == round(93.0 - 0.3, 2)
+    g = compute_candles(_ohlc([100.0] * 5 + [101.0 + i for i in range(7)], [100.0] * 5 + [100.5 + i for i in range(7)]))
+    assert g["green_streak"] == 7 and g["high_break_days"] == 7
+    assert pd.isna(compute_candles(pd.Series([1.0, 2.0]))["red_streak"])          # closes only: no candles
+
+
+def test_v323_fno_largecaps_and_suggestion():
+    import datetime as dt
+
+    from core import dma
+    sl = pd.DataFrame({"stock": ["TCS", "INFY", "SRF"], "marketcap": ["Large cap", "Large cap", "Mid cap"],
+                       "fno": [True, "No", False]})
+    trades = pd.DataFrame({"stock": ["INFY", "SRF", "NIFTY"], "type": ["Naked Put Sell", "Equity Intraday", "Iron Condor"]})
+    assert dma.fno_stocks(sl, [trades]) == {"TCS", "INFY", "NIFTY"}
+    assert dma.large_caps(sl) == {"TCS", "INFY"}
+    assert dma.put_ready({"stock": "SRF", "state": dma.STATE_BEST}, fno={"TCS"}) == dma.NOT_FNO
+    assert dma.put_ready({"stock": "TCS", "state": dma.STATE_BEST}, fno={"TCS"}) == "✅ Put-ready"
+    today = dt.date(2026, 12, 25)
+    assert dma.suggestion(None, 100, 90, today)[0] == "Hold"
+    assert dma.suggestion({"state": dma.STATE_BELOW_FALLING}, 100, 70, today)[0] == "Exit"
+    assert dma.suggestion({"state": dma.STATE_BELOW_FALLING}, 100, 90, today)[0] == "Hold"
+    assert dma.suggestion({"state": dma.STATE_BEST}, 100, 120, today)[0] == "Buy"
+    assert dma.suggestion({"state": dma.STATE_RECLAIM, "next_results": pd.Timestamp("2027-01-02")}, 100, 120,
+                          today)[0] == "Hold"
+    assert dma.suggestion({"state": dma.STATE_HIGH}, 100, 150, today) == ("Hold", "At or near the 52-week high — don't chase")
+
+
+def test_v323_short_history_keeps_ticker_and_cmp_fetch(tmp_path, monkeypatch):
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core import dma, dma_job, store
+    from core import symbols as sy
+    assert sy.alias_symbol("JIO PLATFORM") == "JPL.NS" and sy.alias_symbol("JIO FINANCE") == "JIOFIN.NS"
+    assert sy.alias_symbol("HDB FINANCE") == "HDBFS.NS" and sy.alias_symbol("NIFTY") == "^NSEI"
+    store.save_users(store.add_user(store.load_users(), "Mitul"))
+    store.save_frame("_shared", "stocks", pd.DataFrame({"stock": ["JIO PLATFORM", "TCS"], "marketcap": ["Large cap"] * 2,
+                                                        "ticker": ["", ""]}))
+    data = {"JPL.NS": _ohlc([1400.0 + i for i in range(40)]), "TCS.NS": _ohlc([3000.0] * 230)}
+    fake = lambda s: data.get(s, pd.DataFrame(columns=["Open", "High", "Low", "Close"]))  # noqa: E731
+    summ = dma_job.run(fetcher=fake, pause=0, results_fetcher=lambda s: pd.NaT, searcher=lambda q: [])
+    assert summ["ok"] == ["TCS"] and summ.get("short") == ["JIO PLATFORM"] and not summ["failed"]
+    sl = store.load_frame("_shared", "stocks").set_index("stock")
+    assert sl.at["JIO PLATFORM", "ticker"] == "JPL"                    # filled although too new for a 200 DMA
+    mk = store.load_frame("_shared", "market_dma").set_index("stock")
+    assert "Listed recently: 40 days" in mk.at["JIO PLATFORM", "status"]
+    assert mk.at["JIO PLATFORM", "green_streak"] == 0 and mk.at["JIO PLATFORM", "last_close"] == 1439.0
+    # current market price uses the ticker already found
+    calls = []
+    quote = lambda s: (calls.append(s), _ohlc([1450.0, 1461.5]))[1]  # noqa: E731
+    new_mk, cs = dma.fetch_cmp(["JIO PLATFORM"], store.load_frame("_shared", "market_dma"), fetcher=quote,
+                               searcher=lambda q: [], pause=0)
+    assert cs["ok"] == ["JIO PLATFORM"] and calls == ["JPL.NS"]
+    assert new_mk.set_index("stock").at["JIO PLATFORM", "cmp"] == 1461.5
+
+
+def test_v323_stock_list_fno_column():
+    from core.parse import clean_stock_list
+    df, errs, _ = clean_stock_list(pd.DataFrame({"Stock Name": ["TCS", "NEOGEN"], "F&O": ["Yes", "No"]}))
+    assert not errs and list(df["fno"]) == [True, False]

@@ -63,7 +63,9 @@ def fill_listed_tickers(stock_list: pd.DataFrame | None, market: pd.DataFrame) -
     if stock_list is None or stock_list.empty or "stock" not in stock_list.columns:
         return []
     mk = normalise_market(market)
-    ok = mk[mk["status"].astype(str) == "OK"].set_index("stock")["symbol"]
+    # any stock whose ticker returned prices (also newly listed ones too short for a 200 DMA)
+    found = mk["symbol_source"].fillna("").astype(str).ne("") & mk["symbol"].fillna("").astype(str).ne("")
+    ok = mk[found].set_index("stock")["symbol"]
     sl = stock_list.copy()
     if "ticker" not in sl.columns:
         sl["ticker"] = ""

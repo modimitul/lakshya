@@ -4,7 +4,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from core import state
+from core import state, store
 from core.benchmarks import Z_COLUMN, cagr_table, comparison_table, get_monthly, period_label
 from core.filters import plain_table, stock_month_filter
 from core.formatting import inr, pct
@@ -787,8 +787,68 @@ with monthly_tab:
                 plain_table(brk_t, key="tbl_brokerage")
 
 # ================================================================ INVESTMENT ==
-def render_holdings(view: pd.DataFrame, heading: str, key: str) -> dict:
-    """KPIs, holdings table, sector donut and top holdings for one slice. Returns sheets for export."""
+def _equity_book_columns(h: pd.DataFrame, view: pd.DataFrame, market: pd.DataFrame) -> pd.DataFrame:
+    """Add CMP, days held, % annual return, 200 DMA status, next results and a Hold/Exit/Buy signal
+    to a holdings table (one row per stock)."""
+    import datetime as _dt
+
+    from core import dma as _dma
+
+    today = _dt.date.today()
+    mk = market.set_index("stock") if market is not None and not market.empty else pd.DataFrame()
+    v = view.copy()
+    v["_stk"] = v["stock"].astype(str).str.strip().str.upper()
+    v["_days"] = (pd.Timestamp(today) - pd.to_datetime(v["month"], errors="coerce")).dt.days.clip(lower=0)
+    v["_c"] = pd.to_numeric(v["cost"], errors="coerce").fillna(0)
+    days = v.groupby("_stk").apply(lambda g: (g["_days"] * g["_c"]).sum() / g["_c"].sum() if g["_c"].sum() else
+                                   g["_days"].mean(), include_groups=False)
+    out = h.copy()
+    keys = out["Stock"].astype(str).str.strip().str.upper()
+
+    def mget(stk, col):
+        if mk.empty or stk not in mk.index:
+            return None
+        val = mk.at[stk, col]
+        return None if (val is None or (not isinstance(val, str) and pd.isna(val))) else val
+
+    cmp_vals, cmp_live = [], []
+    for stk in keys:
+        live = mget(stk, "cmp")
+        cmp_vals.append(float(live) if live is not None else (float(mget(stk, "last_close")) if mget(stk, "last_close")
+                                                                is not None else float("nan")))
+        cmp_live.append(live is not None)
+    out["CMP"] = cmp_vals
+    out["_live"] = cmp_live
+    out["Days held"] = keys.map(days).astype(float)
+    value = out["Qty"].astype(float) * out["CMP"]
+    ratio = value / out["Cost"].astype(float)
+    out["% annual return"] = [((r ** (365.0 / d)) - 1) * 100 if pd.notna(r) and r > 0 and pd.notna(d) and d >= 30
+                              else float("nan") for r, d in zip(ratio, out["Days held"])]
+    status, nxt, sug, why = [], [], [], []
+    for stk, avg, price in zip(keys, out["Buy"], out["CMP"]):
+        row = mk.loc[stk].to_dict() if not mk.empty and stk in mk.index else None
+        if row is None or not isinstance(row.get("state"), str) or not row.get("state"):
+            status.append("No 200 DMA yet" if row is not None else "Not fetched")
+        else:
+            status.append(f"{'Below' if bool(row.get('below')) else 'Above'} · {row.get('dma_trend') or ''}".strip(" ·"))
+        nr = pd.to_datetime(row.get("next_results"), errors="coerce") if row else pd.NaT
+        nxt.append(nr.strftime("%d-%b-%y") if pd.notna(nr) else "")
+        has_state = bool(row) and isinstance(row.get("state"), str) and bool(row.get("state"))
+        label, reason = _dma.suggestion(row if has_state else None, float(avg) if pd.notna(avg) else 0.0,
+                                        float(price) if pd.notna(price) else float("nan"), today)
+        sug.append(label)
+        why.append(reason)
+    out["200 DMA status"] = status
+    out["Next results"] = nxt
+    out["Suggestion"] = sug
+    out["Why"] = why
+    return out
+
+
+def render_holdings(view: pd.DataFrame, heading: str, key: str, market: pd.DataFrame | None = None) -> dict:
+    """KPIs, holdings table, sector donut and top holdings for one slice. Returns sheets for export.
+    With `market` (Equity/ETF), the table also carries CMP, days held, % annual return, 200 DMA status,
+    next results and a Hold/Exit/Buy suggestion."""
     h = holdings(view)
     alloc = sector_allocation(view)
     total = float(view["cost"].sum())
@@ -817,20 +877,62 @@ def render_holdings(view: pd.DataFrame, heading: str, key: str) -> dict:
 
     h_sorted = h.sort_values("Cost", ascending=False, na_position="last")
     h_shown = h_sorted
-    shown = h_shown.copy()
-    shown["Qty"] = shown["Qty"].map(lambda v: inr(v) if pd.notna(v) else "—")
-    shown["Buy"] = shown["Buy"].map(lambda v: inr(v) if pd.notna(v) else "—")
-    shown["Cost"] = shown["Cost"].map(inr)
-    shown["% Investment"] = shown["% Investment"].map(pct)
-    shown["Gift"] = shown["Gift"].map(lambda v: inr(v) if v else "")
     shown_total = float(pd.to_numeric(h_shown["Cost"], errors="coerce").sum())
     shown_gifts = float(pd.to_numeric(h_shown["Gift"], errors="coerce").fillna(0).sum()) if "Gift" in h_shown else 0.0
-    total_row = pd.DataFrame([{"Stock": "Grand Total", "Sector": "", "Qty": "", "Buy": "",
-                               "Cost": inr(shown_total),
-                               "% Investment": pct(shown_total / total * 100) if total else "100.00",
-                               "Gift": inr(shown_gifts) if shown_gifts else ""}])
-    shown = pd.concat([shown, total_row], ignore_index=True)
-    plain_table(shown, key=f"tbl_{key}_holdings")
+    if market is not None:
+        eb = _equity_book_columns(h_shown, view, market)
+        value_all = float((eb["Qty"].astype(float) * eb["CMP"]).sum(skipna=True))
+        priced = eb["CMP"].notna()
+        cost_priced = float(eb.loc[priced, "Cost"].astype(float).sum())
+        w_days = (float((eb["Days held"] * eb["Cost"].astype(float)).sum() / eb["Cost"].astype(float).sum())
+                  if eb["Cost"].astype(float).sum() else float("nan"))
+        tot_ann = (((value_all / cost_priced) ** (365.0 / w_days) - 1) * 100
+                   if cost_priced and value_all > 0 and pd.notna(w_days) and w_days >= 30 else float("nan"))
+        shown = pd.DataFrame({
+            "Stock": eb["Stock"], "Sector": eb["Sector"],
+            "Qty": eb["Qty"].map(lambda v: inr(v) if pd.notna(v) else "—"),
+            "Avg buy price": eb["Buy"].map(lambda v: inr(v, 2) if pd.notna(v) else "—"),
+            "CMP": [(inr(c, 2) + ("" if live else "*")) if pd.notna(c) else "" for c, live in zip(eb["CMP"], eb["_live"])],
+            "Cost": eb["Cost"].map(inr), "% Investment": eb["% Investment"].map(pct),
+            "Days held": eb["Days held"].map(lambda v: f"{int(round(v)):,}" if pd.notna(v) else ""),
+            "% annual return": eb["% annual return"].map(lambda v: f"{v:.2f}%" if pd.notna(v) else "—"),
+            "200 DMA status": eb["200 DMA status"], "Next results": eb["Next results"],
+            "Suggestion": eb["Suggestion"], "Why": eb["Why"],
+            "Gift": eb["Gift"].map(lambda v: inr(v) if v else ""),
+        })
+        total_row = pd.DataFrame([{"Stock": "Grand Total", "Sector": "", "Qty": "", "Avg buy price": "",
+                                   "CMP": inr(value_all) + " value" if value_all else "",
+                                   "Cost": inr(shown_total),
+                                   "% Investment": pct(shown_total / total * 100) if total else "100.00",
+                                   "Days held": f"{int(round(w_days)):,}" if pd.notna(w_days) else "",
+                                   "% annual return": f"{tot_ann:.2f}%" if pd.notna(tot_ann) else "—",
+                                   "200 DMA status": "", "Next results": "",
+                                   "Suggestion": " · ".join(f"{k} {v}" for k, v in eb["Suggestion"].value_counts().items()),
+                                   "Why": "", "Gift": inr(shown_gifts) if shown_gifts else ""}])
+        shown = pd.concat([shown, total_row], ignore_index=True)
+        plain_table(shown, key=f"tbl_{key}_holdings")
+        cmp_t = pd.to_datetime(market["cmp_time"], errors="coerce").max() if "cmp_time" in market else pd.NaT
+        st.caption("CMP = current market price from **Fetch current market prices**"
+                   + (f" (last fetched {cmp_t:%d-%b %H:%M})" if pd.notna(cmp_t) else "")
+                   + "; * = last evening close where no current price was fetched. Days held is cost-weighted from "
+                   "each lot's purchase month; % annual return compounds value at CMP ÷ cost over those days (shown "
+                   "from 30 days). **Suggestion** is a mechanical signal from the 200 DMA trend, the 52-week high and "
+                   "the results date (Exit = below a falling 200 DMA and 25%+ under cost) — not advice; the exit "
+                   "signals and fall type in Learnings still decide.")
+        h = eb.drop(columns=["_live"])
+    else:
+        shown = h_shown.copy()
+        shown["Qty"] = shown["Qty"].map(lambda v: inr(v) if pd.notna(v) else "—")
+        shown["Buy"] = shown["Buy"].map(lambda v: inr(v) if pd.notna(v) else "—")
+        shown["Cost"] = shown["Cost"].map(inr)
+        shown["% Investment"] = shown["% Investment"].map(pct)
+        shown["Gift"] = shown["Gift"].map(lambda v: inr(v) if v else "")
+        total_row = pd.DataFrame([{"Stock": "Grand Total", "Sector": "", "Qty": "", "Buy": "",
+                                   "Cost": inr(shown_total),
+                                   "% Investment": pct(shown_total / total * 100) if total else "100.00",
+                                   "Gift": inr(shown_gifts) if shown_gifts else ""}])
+        shown = pd.concat([shown, total_row], ignore_index=True)
+        plain_table(shown, key=f"tbl_{key}_holdings")
 
     sec = alloc.sort_values("Cost", ascending=False, na_position="last").copy()
     sec["Cost"] = sec["Cost"].map(inr)
@@ -941,6 +1043,28 @@ with invest_tab:
             inv_sheets["Asset classes"] = summary
 
         if not view.empty:
+            from core import dma as _dma
+            from core import dma_job as _job
+
+            _market = _job.market_frame()
+            _priced = view[view["asset_class"].isin(_dma.DMA_CLASSES)]
+            pc1, pc2 = st.columns([1, 3])
+            if pc1.button("Fetch current market prices", key="rep_fetch_cmp",
+                          help="Latest price for your Equity and ETF holdings (Yahoo's NSE quotes, ~15 min delayed "
+                               "in market hours)."):
+                with st.spinner("Fetching current market prices…"):
+                    _stocks = sorted(_priced["stock"].astype(str).str.strip().str.upper().unique())
+                    _new_mk, _sum = _dma.fetch_cmp(_stocks, _market,
+                                                   tickers=_dma.listed_tickers(store.load_frame("_shared", "stocks")))
+                    store.save_frame("_shared", "market_dma", _new_mk)
+                st.session_state["reports_flash"] = [
+                    f"Fetched current prices for {len(_sum['ok'])} of {len(_stocks)} holding(s)."
+                    + (" No price for: " + ", ".join(_sum["failed"]) if _sum["failed"] else "")]
+                st.rerun()
+            _cmp_t = pd.to_datetime(_market["cmp_time"], errors="coerce").max() if not _market.empty else pd.NaT
+            pc2.caption("Equity and ETF tables show CMP, days held, % annual return, the 200 DMA status, next results "
+                        "and a Hold / Exit / Buy signal"
+                        + (f" — prices last fetched {_cmp_t:%d-%b-%Y %H:%M}." if pd.notna(_cmp_t) else "."))
             class_tabs = st.tabs(ASSET_CLASSES)
             for tab, cls in zip(class_tabs, ASSET_CLASSES):
                 with tab:
@@ -948,7 +1072,8 @@ with invest_tab:
                     if slice_.empty:
                         st.info(f"No {cls} holdings in the current selection.")
                     else:
-                        inv_sheets.update(render_holdings(slice_, f"{cls}", key=cls.replace(" ", "_").lower()))
+                        inv_sheets.update(render_holdings(slice_, f"{cls}", key=cls.replace(" ", "_").lower(),
+                                                          market=_market if cls in _dma.DMA_CLASSES else None))
             inv_sheets["Holdings (remaining)"] = view.assign(Month=view["month"].dt.strftime("%b-%y"))
         inv_sheets["All entries"] = classified_all.assign(Month=classified_all["month"].dt.strftime("%b-%y"))
 

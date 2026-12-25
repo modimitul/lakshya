@@ -178,6 +178,26 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.23
+
+- **Books → Scans** (new page): the 200 DMA tracker, put-selling scan, stocks below their 200 DMA and
+  the status list moved here from the Investment Book, plus two new scans for the **Large caps in your
+  portfolio** (Large cap per Stocks Management):
+  - **Candle streaks** — 🔴 7–9 red candles in a row and 🟢 7–9 green candles in a row (close vs open),
+    with the move over the streak.
+  - **Breaking the previous day's low or high** — lower lows / higher highs, with the number of days in a
+    row (minimum adjustable).
+- **Put-ready only for F&O stocks.** Stocks Management has an **F&O** column (ticked automatically for
+  anything traded as futures or options in a Trading Book; editable; F&O column accepted in uploads).
+  The put scan shows F&O stocks only by default; other stocks read "Not in F&O".
+- **Dashboard Reports → Investments → Equity (and ETF)**: Avg buy price, **CMP**, Days held (cost-weighted),
+  % annual return, 200 DMA status, Next results and a mechanical **Hold / Exit / Buy** suggestion with the
+  reason; **Fetch current market prices** button.
+- **Tickers**: every Stocks Management row is now checked (indices, ETFs and funds too); newly listed stocks
+  get their ticker even before 200 days of prices; JIO FINANCE → JIOFIN, JIO PLATFORM → JPL,
+  HDB FINANCE → HDBFS and index tickers (NIFTY → ^NSEI …) added; the Yahoo search also tries "Ltd"/"India".
+- Daily prices are now full candles (open/high/low/close).
+
 ## What's new in v3.22
 
 - **Tickers found automatically** (fixes "No price history — check the symbol"). Stock names such as

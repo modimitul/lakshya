@@ -25,16 +25,18 @@ for _flash in st.session_state.pop("stocks_flash", []):
 
 saved = store.load_frame(SHARED, "stocks")
 if saved is None or saved.empty or "stock" not in saved.columns:
-    saved = pd.DataFrame(columns=["stock", "sector", "marketcap", "note", "ticker"])
+    saved = pd.DataFrame(columns=["stock", "sector", "marketcap", "note", "ticker", "fno"])
 for col in ("sector", "marketcap", "note", "ticker"):
     if col not in saved.columns:
         saved[col] = ""
+if "fno" not in saved.columns:
+    saved["fno"] = False
 
 # ------------------------------------------------------------------ upload ----
 with st.expander(f"Upload a stock list ({len(saved):,} saved)", expanded=saved.empty):
     st.caption("Excel or CSV with the columns **Sector**, **Stock Name**, **Marketcap** "
-               "(Large cap / Mid cap / Small cap) and optionally **Ticker** (NSE symbol, e.g. BAJFINANCE). "
-               "Extra columns are ignored.")
+               "(Large cap / Mid cap / Small cap) and optionally **Ticker** (NSE symbol, e.g. BAJFINANCE) and "
+               "**F&O** (Yes/No). Extra columns are ignored.")
     st.download_button("Download the template (.xlsx)", stocklist_template_bytes(),
                        file_name="stock-list-template.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -63,7 +65,7 @@ with st.expander(f"Upload a stock list ({len(saved):,} saved)", expanded=saved.e
                 if upload_mode.startswith("Merge") and not saved.empty:
                     merged = saved.set_index("stock")
                     incoming = cleaned.set_index("stock")
-                    for col in ("sector", "marketcap", "note", "ticker"):
+                    for col in ("sector", "marketcap", "note", "ticker", "fno"):
                         if col not in incoming.columns:
                             continue
                         fresh = incoming[col].replace("", pd.NA).dropna()
@@ -118,6 +120,9 @@ if c_find.button("Find & check tickers", key="stocks_find_tickers",
     st.rerun()
 c_note.caption("Runs automatically every weekday evening too, for holdings and the large/mid/small caps here.")
 
+_traded_fno = _dma.fno_stocks(None, [state.get_frame("trades", slug=u["slug"]) for u in state.users()])
+_fno_flag = [(str(f).strip().lower() in ("true", "yes", "y", "1", "✓")) or (str(n).strip().upper() in _traded_fno)
+             for n, f in zip(saved["stock"], saved["fno"])]
 grid = pd.DataFrame({
     "Delete": pd.Series([False] * len(saved), dtype=bool),
     "Stock": pd.Series(saved["stock"].astype(str).str.strip().str.upper().tolist(), dtype="string"),
@@ -126,6 +131,7 @@ grid = pd.DataFrame({
     "Sector": pd.Series(saved["sector"].fillna("").astype(str).replace({"nan": "", "NAN": ""}).tolist(),
                         dtype="string"),
     "Marketcap": pd.Series(saved["marketcap"].fillna("").astype(str).replace({"nan": ""}).tolist(), dtype="string"),
+    "F&O": pd.Series(_fno_flag, dtype=bool),
     "Note": pd.Series(saved["note"].fillna("").astype(str).replace({"nan": "", "None": "", "<NA>": ""}).tolist(),
                       dtype="string"),
     "Price check": pd.Series([_price_check(n) for n in saved["stock"]], dtype="string"),
@@ -147,6 +153,9 @@ edited = st.data_editor(
         "Sector": st.column_config.TextColumn("Sector", help="e.g. IT, BANK, CHEMICALS"),
         "Marketcap": st.column_config.SelectboxColumn("Marketcap", options=MARKETCAP_OPTIONS,
                                                       help="Large cap / Mid cap / Small cap"),
+        "F&O": st.column_config.CheckboxColumn(
+            "F&O", help="Has futures & options. Only F&O stocks get a Put-ready verdict in Scans. Stocks you have "
+                        "traded futures or options on are ticked automatically."),
         "Note": st.column_config.TextColumn("Note (optional)"),
     },
 )
@@ -163,7 +172,8 @@ if st.button("Save list", type="primary"):
                          "sector": str(r.get("Sector") or "").strip().upper(),
                          "marketcap": str(r.get("Marketcap") or "").strip(),
                          "note": str(r.get("Note") or "").strip(),
-                         "ticker": "" if tk in ("<NA>", "NAN", "NONE") else tk})
+                         "ticker": "" if tk in ("<NA>", "NAN", "NONE") else tk,
+                         "fno": bool(r.get("F&O")) if pd.notna(r.get("F&O")) else False})
     frame = pd.DataFrame(rows) if rows else None
     store.save_frame(SHARED, "stocks", frame)
     # a changed ticker takes effect on the next fetch for everyone (drops an older per-stock override)

@@ -175,6 +175,7 @@ greeks = st.Page("screens/greeks.py", title="Options Greeks", icon=":material/fu
 trading = st.Page("screens/trading_input.py", title="Trading Book", icon=":material/upload_file:")
 portfolio = st.Page("screens/portfolio_input.py", title="Investment Book", icon=":material/account_balance:")
 cash = st.Page("screens/cash.py", title="Cash Management", icon=":material/payments:")
+scans = st.Page("screens/scans.py", title="Scans", icon=":material/query_stats:")
 learnings = st.Page("screens/learnings.py", title="Learnings", icon=":material/school:")
 benchmarks = st.Page("screens/benchmarks.py", title="Benchmarks", icon=":material/show_chart:")
 reports = st.Page("screens/reports.py", title="Dashboard Reports", icon=":material/bar_chart:")
@@ -184,7 +185,7 @@ users_page = st.Page("screens/users_admin.py", title="User management", icon=":m
 # Sections draw a labelled divider in the sidebar: Overview | Books | Reports | Settings.
 st.navigation({
     "Overview": [home, benchmarks, greeks, guide],
-    "Books": [trading, portfolio, cash],
+    "Books": [trading, portfolio, cash, scans],
     "Reports": [reports],
     "Learnings": [learnings],
     "Settings": [stocks_page, users_page],
