@@ -1419,7 +1419,7 @@ def test_v324_scan_stock_rules():
     assert r["side"] == "put" and r["strike"] < r["spot"] and r["premium_stop"] == round(r["premium"] * 2, 2)
     assert r["spot_stop"] >= r["strike"]                                      # 200 DMA or strike, whichever first
     if r["strategy"] != "Skip":
-        assert r["strategy"].startswith("Naked put") and r["edge"].startswith("✅")
+        assert r["strategy"].startswith("Naked put") and r["edge"].startswith(("✅", "🟡"))
     mid = scan_stock("SRF", up, row, large_cap=False, index=False, iv_premium=0.15, today=dt.date(2026, 12, 25))
     assert mid["strategy"] in ("Bull put spread", "Skip")
     down = _gbm(-0.35, 0.25, seed=4)
@@ -1436,3 +1436,114 @@ def test_v324_scan_stock_rules():
                                        and w["strategy"].startswith("Naked put"))        # strategy still shown
     ix = scan_stock("NIFTY", up, soon, large_cap=False, index=True, iv_premium=0.15, today=dt.date(2026, 12, 25))
     assert not ix.get("wait") and "⏳" not in str(ix["edge"])                          # indices have no results
+
+
+# ---------------------------------------------------------------- v3.25 --
+def test_v325_nse_expiry_calendar():
+    import datetime as dt
+
+    from core import expiry as ex
+
+    assert ex.monthly_expiry(2026, 12) == dt.date(2026, 12, 29)            # last Tuesday
+    assert ex.monthly_expiry(2027, 1) == dt.date(2027, 1, 25)              # 26-Jan (Tuesday) is Republic Day
+    assert ex.monthly_expiry(2027, 3) == dt.date(2027, 3, 30)
+    today = dt.date(2026, 12, 26)
+    assert ex.next_month_expiry(today) == dt.date(2027, 1, 25)             # in December: the January contract
+    assert ex.upcoming_expiries(today, 3) == [dt.date(2026, 12, 29), dt.date(2027, 1, 25), dt.date(2027, 2, 23)]
+    assert ex.upcoming_expiries(dt.date(2026, 12, 30), 1) == [dt.date(2027, 1, 25)]
+    assert ex.next_month_expiry(dt.date(2026, 12, 30)) == dt.date(2027, 1, 25)
+    assert ex.sessions_until(today, dt.date(2027, 1, 25)) == 21           # 4 in Dec + 17 in Jan
+    assert ex.sessions_until(dt.date(2027, 3, 9), dt.date(2027, 3, 12)) == 2   # 10-Mar holiday skipped
+    assert "Jan-2027" in ex.label(dt.date(2027, 1, 25), today) and "21 sessions" in ex.label(dt.date(2027, 1, 25), today)
+
+
+def test_v325_implied_vol_probabilities_and_spreads():
+    from core.option_scan import bs_price, hedge_width, implied_vol, prob_beyond, quote_metrics, strategy_meaning
+
+    S, K, tau = 1000.0, 920.0, 21 / 252
+    p = float(bs_price(S, K, tau, 0.30, "put"))
+    assert abs(implied_vol(S, K, tau, p, "put") - 0.30) < 1e-4
+    c = float(bs_price(S, 1080.0, tau, 0.22, "call"))
+    assert abs(implied_vol(S, 1080.0, tau, c, "call") - 0.22) < 1e-4
+    assert implied_vol(S, 1100.0, tau, 50.0, "put") != implied_vol(S, 1100.0, tau, 50.0, "put")   # below intrinsic: NaN
+    assert prob_beyond(S, 900, tau, 0.25, "put") > prob_beyond(S, 950, tau, 0.25, "put")
+    lo = quote_metrics(spot=S, strike=K, premium=3.0, tau=tau, hv=0.25, kind="put", strategy="Naked put", dma200=950)
+    hi = quote_metrics(spot=S, strike=K, premium=9.0, tau=tau, hv=0.25, kind="put", strategy="Naked put", dma200=950)
+    assert hi["iv"] > lo["iv"] and hi["chance_otm"] < lo["chance_otm"]     # a richer premium means a riskier strike
+    for m in (lo, hi):
+        assert m["pop"] > m["chance_otm"]                                  # breakeven sits beyond the strike
+        assert m["spot_stop"] == 950 and m["stop_reason"] == "200 DMA"     # 200 DMA above the strike comes first
+    assert lo["breakeven"] == 917.0 and lo["premium_stop"] == 6.0 and lo["target"] == 1.5
+    assert hi["premium_check"].startswith("Rich") and lo["premium_check"].startswith("Thin")
+    sp = quote_metrics(spot=S, strike=1080.0, premium=6.0, tau=tau, hv=0.22, kind="call",
+                       strategy="Bear call spread", dma200=1050)
+    w = hedge_width(S)
+    assert w == 60.0 and sp["hedge_strike"] == 1140.0                    # 5% of 1,000 in 20-point steps
+    assert 0 < sp["net_credit"] < 6.0 and abs(sp["max_loss"] - (w - sp["net_credit"])) < 0.02
+    assert sp["spot_stop"] == 1050 and sp["breakeven"] == 1086.0
+    naked = quote_metrics(spot=S, strike=K, premium=3.0, tau=tau, hv=0.25, kind="put", strategy="Naked put")
+    assert naked["hedge_strike"] != naked["hedge_strike"]                  # no insurance leg for naked
+    assert "insurance" in strategy_meaning("Bull put spread") and "caps" in strategy_meaning("Bear call spread")
+    assert strategy_meaning("Naked put (buy-list price) or bull put spread").startswith("Sell one put")
+
+
+def test_v325_lifetime_high_tracking():
+    import datetime as dt
+
+    import numpy as np
+
+    from core import dma
+
+    idx = pd.bdate_range(end="2026-12-24", periods=260)
+    c = pd.Series(np.linspace(100, 160, 260), index=idx)
+    ohlc = pd.DataFrame({"Open": c, "High": c + 2, "Low": c - 2, "Close": c})
+    calls = []
+
+    def ath(sym):
+        calls.append(sym)
+        return 400.0, pd.Timestamp("2021-10-01")
+
+    fetch = lambda s, period="2y": ohlc if s == "ABC.NS" else pd.DataFrame()   # noqa: E731
+    now = dt.datetime(2026, 12, 24, 17, 0)
+    mk, summ = dma.refresh(["ABC"], None, fetcher=fetch, pause=0, now=now, results_fetcher=lambda s: pd.NaT,
+                           searcher=lambda q: [], ath_fetcher=ath)
+    r = mk.set_index("stock").loc["ABC"]
+    assert r["ath"] == 400.0 and r["ath_source"] == "Lifetime" and pd.Timestamp(r["ath_date"]).year == 2021
+    assert abs(r["pct_below_ath"] - 60.0) < 0.01                           # 160 is 60% below 400
+    mk2, _ = dma.refresh(["ABC"], mk, fetcher=fetch, pause=0, now=now + dt.timedelta(days=3),
+                         results_fetcher=lambda s: pd.NaT, searcher=lambda q: [], ath_fetcher=ath)
+    assert len(calls) == 1                                                 # full history re-checked monthly only
+    # a new high in the daily data lifts the stored lifetime high without a full re-check
+    c2 = pd.Series(np.linspace(100, 450, 260), index=idx)
+    ohlc2 = pd.DataFrame({"Open": c2, "High": c2 + 2, "Low": c2 - 2, "Close": c2})
+    mk3, _ = dma.refresh(["ABC"], mk2, fetcher=lambda s, period="2y": ohlc2 if s == "ABC.NS" else pd.DataFrame(),
+                         pause=0, now=now + dt.timedelta(days=5), results_fetcher=lambda s: pd.NaT,
+                         searcher=lambda q: [], ath_fetcher=ath)
+    r3 = mk3.set_index("stock").loc["ABC"]
+    assert r3["ath"] == 452.0 and len(calls) == 1 and r3["pct_below_ath"] < 1
+    # no lifetime source at all: the 2-year high stands in
+    mk4, _ = dma.refresh(["ABC"], None, fetcher=fetch, pause=0, now=now, results_fetcher=lambda s: pd.NaT,
+                         searcher=lambda q: [], ath_fetcher=lambda s: (float("nan"), pd.NaT))
+    r4 = mk4.set_index("stock").loc["ABC"]
+    assert r4["ath"] == 162.0 and r4["ath_source"] == "2-year high"
+
+
+def test_v325_results_against_chosen_expiry():
+    import datetime as dt
+
+    from core import dma
+    from core.option_scan import scan_stock
+
+    up = _gbm(0.30, 0.20, seed=11)
+    row = {"state": dma.STATE_BEST, "dma200": float(up.rolling(200).mean().iloc[-1]),
+           "next_results": pd.Timestamp("2027-01-20")}
+    today = dt.date(2026, 12, 26)
+    dec = scan_stock("TCS", up, row, large_cap=True, index=False, iv_premium=0.15, today=today,
+                     horizon=2, expiry=dt.date(2026, 12, 29))
+    jan = scan_stock("TCS", up, row, large_cap=True, index=False, iv_premium=0.15, today=today,
+                     horizon=21, expiry=dt.date(2027, 1, 25))
+    if dec["strategy"] != "Skip":
+        assert not dec["wait"]                                             # results after the December expiry
+    if jan["strategy"] != "Skip":
+        assert jan["wait"] and "20-Jan" in jan["edge"]                     # results before the January expiry
+    assert {"tau", "index", "dma200"} <= set(jan)

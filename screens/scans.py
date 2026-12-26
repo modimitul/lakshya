@@ -24,9 +24,22 @@ for _msg in st.session_state.pop("investbook_flash", []):
 INDEX_NAMES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "NIFTY50", "NIFTYBANK"}
 
 
+QUOTES_FRAME = "option_quotes"
+QUOTE_COLS = ["stock", "side", "expiry", "strike", "premium", "updated_at"]
+
+
+def _today_ist():
+    import datetime as _dt
+    from zoneinfo import ZoneInfo
+    return _dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
+
+
 @st.cache_data(show_spinner=False, max_entries=8)
 def _run_option_scan(stamp: str, history: pd.DataFrame, market: pd.DataFrame, names: tuple, large: tuple,
-                     indices: tuple, prob: float, horizon: int, decay: float, stop: float, ivp: float) -> pd.DataFrame:
+                     indices: tuple, prob: float, horizon: int, decay: float, stop: float, ivp: float,
+                     expiry_iso: str, today_iso: str) -> pd.DataFrame:
+    import datetime as _dt
+
     from core import dma as _dma
     from core.option_scan import scan_stock
 
@@ -37,40 +50,153 @@ def _run_option_scan(stamp: str, history: pd.DataFrame, market: pd.DataFrame, na
         if closes.empty or stk not in mk.index:
             continue
         rows.append(scan_stock(stk, closes, mk.loc[stk].to_dict(), large_cap=stk in large, index=stk in indices,
-                               prob=prob, horizon=horizon, decay=decay, stop=stop, iv_premium=ivp))
+                               prob=prob, horizon=horizon, decay=decay, stop=stop, iv_premium=ivp,
+                               today=_dt.date.fromisoformat(today_iso), expiry=_dt.date.fromisoformat(expiry_iso)))
     return pd.DataFrame(rows)
 
 
+def _load_quotes() -> pd.DataFrame:
+    q = state.get_frame(QUOTES_FRAME)
+    if q is None or q.empty:
+        return pd.DataFrame({c: pd.Series(dtype="object") for c in QUOTE_COLS})
+    q = q.copy()
+    for c in QUOTE_COLS:
+        if c not in q.columns:
+            q[c] = pd.NA
+    q["stock"] = q["stock"].astype(str).str.strip().str.upper()
+    q["expiry"] = pd.to_datetime(q["expiry"], errors="coerce").dt.date
+    q["strike"] = pd.to_numeric(q["strike"], errors="coerce")
+    q["premium"] = pd.to_numeric(q["premium"], errors="coerce")
+    return q[QUOTE_COLS]
+
+
+def _save_quotes(q: pd.DataFrame, today) -> None:
+    q = q[pd.to_datetime(q["expiry"], errors="coerce").dt.date >= today] if not q.empty else q
+    if q.empty:
+        state.put_frame(QUOTES_FRAME, None)
+        return
+    out = q.copy()
+    out["expiry"] = pd.to_datetime(out["expiry"])
+    state.put_frame(QUOTES_FRAME, out.reset_index(drop=True))
+
+
+def _apply_quote_edits(today) -> None:
+    """Save strike/premium edits from the last run's table (keyed by stock, side and expiry month), then
+    give the table a fresh key so every derived column is recomputed from the saved numbers."""
+    key = f"os_quotes_{state.version('os_quotes_ver')}"
+    ed = st.session_state.get(key)
+    rows = st.session_state.get("os_quote_rows") or []
+    if not isinstance(ed, dict) or not ed.get("edited_rows") or not rows:
+        return
+    import datetime as _dt
+
+    q = _load_quotes()
+    for pos, change in ed["edited_rows"].items():
+        pos = int(pos)
+        if pos >= len(rows) or not isinstance(change, dict):
+            continue
+        r = rows[pos]
+        exp = _dt.date.fromisoformat(r["expiry"])
+        strike = pd.to_numeric(change.get("Strike", r["strike"]), errors="coerce")
+        if "Premium" in change:
+            prem = pd.to_numeric(change["Premium"], errors="coerce")
+        elif "Strike" in change and (pd.isna(strike) or abs(float(strike) - float(r["strike"])) > 1e-9):
+            prem = float("nan")                       # new strike: back to the model premium for it
+        else:
+            prem = r["premium"] if r["src"] == "you" else float("nan")
+        same = (q["stock"] == r["stock"]) & (q["side"] == r["side"]) & (q["expiry"] == exp)
+        q = q[~same]
+        if pd.isna(strike) and pd.isna(prem):
+            continue                                  # both cleared: back to the model
+        if pd.isna(strike) or float(strike) <= 0:
+            strike = r["model_strike"]
+        q = pd.concat([q, pd.DataFrame([{
+            "stock": r["stock"], "side": r["side"], "expiry": exp, "strike": float(strike),
+            "premium": float(prem) if pd.notna(prem) and float(prem) > 0 else float("nan"),
+            "updated_at": pd.Timestamp.now()}])], ignore_index=True)
+    _save_quotes(q, today)
+    st.session_state.pop(key, None)
+    state.bump("os_quotes_ver")
+
+
+def _ath_info(names, market: pd.DataFrame, history: pd.DataFrame) -> dict:
+    """{stock: (lifetime high, date, % below it, source)} — falls back to the 2-year high in the price
+    history until the evening fetch has stored the lifetime high."""
+    mk = market.set_index("stock")
+    out = {}
+    for n in names:
+        ath = pd.to_numeric(mk.at[n, "ath"], errors="coerce") if n in mk.index and "ath" in mk.columns else float("nan")
+        when = pd.to_datetime(mk.at[n, "ath_date"], errors="coerce") if pd.notna(ath) else pd.NaT
+        src = str(mk.at[n, "ath_source"]) if pd.notna(ath) and pd.notna(mk.at[n, "ath_source"]) else ""
+        last = pd.to_numeric(mk.at[n, "last_close"], errors="coerce") if n in mk.index else float("nan")
+        h = history[history["stock"] == n]
+        if not h.empty:
+            col = "high" if "high" in h.columns and h["high"].notna().any() else "close"
+            hi = pd.to_numeric(h[col], errors="coerce")
+            if hi.notna().any():
+                h_max = float(hi.max())
+                if pd.isna(ath) or h_max > ath:
+                    ath = h_max
+                    when = pd.to_datetime(h.loc[hi.idxmax(), "date"], errors="coerce")
+                    src = src or "2-year high"
+                if pd.isna(last):
+                    last = float(pd.to_numeric(h["close"], errors="coerce").dropna().iloc[-1])
+        pct = (ath - last) / ath * 100 if pd.notna(ath) and ath > 0 and pd.notna(last) else float("nan")
+        out[n] = (ath, when, pct, src)
+    return out
+
+
 def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
-    """Probability-based option-selling scan, backtested on each F&O stock's own history."""
+    """Probability-based option-selling scan, backtested on each F&O stock's own history. Strike and
+    premium are editable; chance OTM, probability of profit and the stops follow the numbers typed."""
+    import datetime as _dt
+
     from core import dma as _dma
+    from core import expiry as _exp
+    from core.option_scan import EDGE_HELP, STRATEGY_MEANING, bs_price, quote_metrics, strategy_short
 
     st.markdown("#### Option-selling scan — probability strikes, backtested on each stock")
     st.caption("For each F&O stock: the side comes from the trend (puts above a non-falling 200 DMA, calls below a "
-               "falling one), the strike from a target probability of expiring worthless using the stock's 60-day "
+               "falling one), the strike from a target chance of expiring worthless using the stock's 60-day "
                "volatility, and the rule is replayed on the stock's own 2-year history with your profit target and "
                "stop. **No rule wins 90–95% reliably once a stop is used** — the stop is hit on ordinary moves — so "
-               "both win rates are shown and **Edge** needs positive expectancy, not just a high win rate. Premiums "
-               "are model estimates (no NSE option prices on Yahoo); confirm the real premium and strike in your "
-               "broker before trading. Not advice.")
+               "a trade is shown only when the rule made money on that stock, not just won often. **Strike** and "
+               "**Premium** start as model estimates: type the real ones from your broker's option chain and "
+               "everything else in the row is worked out again from your numbers. Not advice.")
     history = store.load_frame("_shared", "price_history")
     if history is None or history.empty:
         st.info("No price history yet — press **Fetch now** once (it is then kept up to date every evening).")
         return
     meta = state.get_meta()
-    c1, c2, c3, c4, c5 = st.columns(5)
+    today = _today_ist()
+    exps = _exp.upcoming_expiries(today, 3)
+    nxt = _exp.next_month_expiry(today)
+    if nxt not in exps:
+        exps = sorted(set(exps) | {nxt})
+    c2, c1, c3, c4, c5 = st.columns([2, 1, 1, 1, 1])
     prob = c1.selectbox("Chance of expiring worthless", [0.85, 0.90, 0.95], index=1, key="os_prob",
                         format_func=lambda v: f"{int(v * 100)}%")
-    horizon = c2.number_input("Sessions to expiry", 10, 30, 20, 1, key="os_horizon",
-                              help="About 20 sessions = selling at the start of a monthly series.")
+    exp_iso = c2.selectbox("Expiry month", [e.isoformat() for e in exps], index=exps.index(nxt), key="os_expiry",
+                           format_func=lambda v: _exp.label(_dt.date.fromisoformat(v), today),
+                           help="NSE monthly options expire on the last Tuesday (the trading day before, if that "
+                                "is a holiday). Next month is chosen by default.")
+    expiry = _dt.date.fromisoformat(exp_iso)
+    horizon = max(3, _exp.sessions_until(today, expiry))
     decay = c3.number_input("Book profit at (% decay)", 30, 90, int(meta.get("tb_target_decay", 50)), 5,
                             key="os_decay") / 100.0
     stop = c4.number_input("Stop at (× premium)", 1.5, 4.0, float(meta.get("tb_stop_multiple", 2.0)), 0.5,
                            key="os_stop", format="%.1f")
     ivp = c5.number_input("Implied vol above historical (%)", 0, 40, 10, 5, key="os_ivp",
-                          help="Option sellers are paid because implied volatility usually sits above realised "
-                               "volatility. 0% prices options at historical volatility (no edge by construction); "
-                               "check your broker's IV vs this stock's historical volatility to set it.") / 100.0
+                          help="Used for the model premiums and the past test. Option sellers are paid because "
+                               "implied volatility usually sits above realised volatility; 0% prices options at "
+                               "historical volatility (no edge by construction).") / 100.0
+    f1, f2, _f3 = st.columns([2, 1, 2])
+    ath_drop = f1.number_input("Only stocks at least this far below their lifetime high (%)", 0, 80, 20, 5,
+                               key="os_ath_drop", help="0 turns the filter off. Stocks near their lifetime high "
+                                                       "are left out (shown under Skipped).")
+    ath_idx = f2.checkbox("Apply to indices too", value=False, key="os_ath_idx",
+                          help="Indices usually trade near their highs, so by default they are not filtered.")
+
     names = sorted(x for x in fno if x in set(history["stock"]))
     if not names:
         st.info("No F&O stock has price history yet. Tick **F&O** in Stocks Management (or trade it in the Trading "
@@ -82,10 +208,34 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
         sl_idx = {str(x).strip().upper() for x in stock_list.loc[
             stock_list["sector"].astype(str).str.upper().str.contains("INDEX"), "stock"]}
     indices = {n for n in names if n in INDEX_NAMES or n in sl_idx}
+
+    # lifetime-high filter
+    athi = _ath_info(names, _dma.normalise_market(market), history)
+    near_high = []
+    if ath_drop > 0:
+        for n in names:
+            if n in indices and not ath_idx:
+                continue
+            ath, when, pct, src = athi[n]
+            if pd.notna(pct) and pct < ath_drop:
+                near_high.append({
+                    "stock": n, "state": "", "edge": "Near lifetime high", "strategy": "Skip",
+                    "why": (f"Only {max(pct, 0):.0f}% below its {'lifetime' if src == 'Lifetime' else src or 'lifetime'} "
+                            f"high of ₹{ath:,.0f}" + (f" ({when:%b-%Y})" if pd.notna(when) else "")
+                            + f" — the scan needs {ath_drop}% or more")})
+    skip_names = {r["stock"] for r in near_high}
+    scan_names = [n for n in names if n not in skip_names]
+
     stamp = str(pd.to_datetime(market["updated_at"], errors="coerce").max())
     with st.spinner("Backtesting the rule on each F&O stock…"):
-        res = _run_option_scan(stamp, history, market, tuple(names), tuple(sorted(big)), tuple(sorted(indices)),
-                               float(prob), int(horizon), float(decay), float(stop), float(ivp))
+        res = _run_option_scan(stamp, history, market, tuple(scan_names), tuple(sorted(big)), tuple(sorted(indices)),
+                               float(prob), int(horizon), float(decay), float(stop), float(ivp),
+                               exp_iso, today.isoformat()) if scan_names else pd.DataFrame()
+    if near_high:
+        mk_state = _dma.normalise_market(market).set_index("stock")["state"]
+        for r in near_high:
+            r["state"] = mk_state.get(r["stock"], "")
+        res = pd.concat([res, pd.DataFrame(near_high)], ignore_index=True)
     if res.empty:
         st.info("Nothing to scan yet.")
         return
@@ -94,45 +244,154 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
         v = pd.to_numeric(v, errors="coerce")
         return inr(v, d) if pd.notna(v) else ""
 
-    def _p(v, d=0):
+    def _p(v, d=1):
         v = pd.to_numeric(v, errors="coerce")
         return f"{v:.{d}f}%" if pd.notna(v) else ""
 
+    _apply_quote_edits(today)
+    quotes = _load_quotes()
     trade = res[~res["strategy"].isin(["Skip"])].copy()
     if not trade.empty:
-        trade["_wait"] = trade.get("wait", False)
-        trade["_wait"] = trade["_wait"].fillna(False).astype(bool)
+        trade["_wait"] = trade["wait"].fillna(False).astype(bool) if "wait" in trade.columns else False
         trade = trade.sort_values(["_wait", "bt_expectancy_pct_prem"], ascending=[True, False])
-        view = pd.DataFrame({
-            "Stock": trade["stock"], "Strategy": trade["strategy"], "Edge": trade["edge"],
-            "Sell": trade["side"].map({"put": "Put", "call": "Call"}),
-            "Strike ≈": trade["strike"].map(lambda v: _m(v, 1)), "Spot": trade["spot"].map(_m),
-            "Model premium": trade["premium"].map(_m), "Chance OTM": trade["prob_otm"].map(lambda v: _p(v, 1)),
-            "Past trades": trade["bt_trades"].map(lambda v: f"{int(v)}"),
-            "Win % (stop)": trade["bt_win_rate"].map(_p), "Win % (to expiry)": trade["bt_expiry_win_rate"].map(_p),
-            "Avg win": trade["bt_avg_win"].map(_m), "Avg loss": trade["bt_avg_loss"].map(_m),
-            "Win/loss": trade["bt_win_loss"].map(lambda v: f"{v:.2f}" if pd.notna(v) and v != float("inf") else "—"),
-            "Expectancy": trade["bt_expectancy"].map(_m),
-            "Exp. % of premium": trade["bt_expectancy_pct_prem"].map(lambda v: _p(v, 0)),
-            "Spot stop": trade["spot_stop"].map(lambda v: _m(v, 0)), "Premium stop": trade["premium_stop"].map(_m),
-            "Book profit at": trade["target"].map(_m), "Trend": trade["state"],
-        })
-        plain_table(view, key="tbl_option_scan", full_height=len(view) <= 25)
-        st.caption("Per share. **Strike ≈** is rounded to a typical NSE strike interval — use the nearest listed "
-                   "strike at or beyond it. **Spot stop**: exit on a close beyond it (the 200 DMA or your strike, "
-                   "whichever comes first); **Premium stop**: buy back if the option reaches it; also close or roll "
-                   "if a new strike is listed beyond yours. **Book profit at**: buy back when the premium falls to "
-                   "this. **⏳ Wait** rows have results inside the expiry — trade them after results. Stocks at their 52-week high use a 95% strike. Spreads cap the tail; naked puts only on "
-                   "large caps at buy-list prices (your rules).")
+        month_txt = f"{expiry:%b-%Y} ({expiry:%d-%b})"
+        rows, meta_rows = [], []
         for _, r in trade.iterrows():
-            st.caption(f"**{r['stock']}** — {r['why']}. {r.get('stop_text', '')}.")
+            side = r["side"]
+            hit = quotes[(quotes["stock"] == r["stock"]) & (quotes["side"] == side) & (quotes["expiry"] == expiry)]
+            q = hit.iloc[-1] if not hit.empty else None
+            strike = float(q["strike"]) if q is not None and pd.notna(q["strike"]) else float(r["strike"])
+            hv = float(r["hv"]) / 100.0
+            tau = float(r["tau"])
+            if q is not None and pd.notna(q["premium"]):
+                prem, src = float(q["premium"]), "you"
+            else:
+                prem = round(float(bs_price(float(r["spot"]), strike, tau, hv * (1 + ivp), side)), 2)
+                src = "you-strike" if q is not None else "model"
+            mx = quote_metrics(spot=float(r["spot"]), strike=strike, premium=prem, tau=tau, hv=hv, kind=side,
+                               strategy=r["strategy"], index=bool(r.get("index", False)), stop=stop, decay=decay,
+                               dma200=r.get("dma200"))
+            when = pd.to_datetime(q["updated_at"], errors="coerce") if q is not None else pd.NaT
+            src_txt = ("Model estimate" if src == "model" else
+                       ("You" if src == "you" else "Your strike, model premium")
+                       + (f" · {when:%d-%b}" if pd.notna(when) else ""))
+            opt = "PE" if side == "put" else "CE"
+            if pd.notna(mx["hedge_strike"]):
+                hedge = f"{mx['hedge_strike']:,.0f} {opt} ≈ ₹{mx['hedge_premium']:,.2f}"
+                maxloss = f"₹{mx['max_loss']:,.2f}"
+            else:
+                hedge = "—"
+                maxloss = "No cap — use the stop"
+            edge = r["edge"]
+            if bool(r.get("wait", False)):
+                edge = edge.replace("⏳ Wait", "⏳ Made money in past test, but wait")
+            rows.append({
+                "Stock": r["stock"], "Sell": "Put" if side == "put" else "Call", "Strike": strike,
+                "Month": month_txt, "Premium": prem, "Numbers from": src_txt, "Edge": edge,
+                "Probability of profit": _p(mx["pop"]), "Chance OTM": _p(mx["chance_otm"]),
+                "Premium vs stock's moves": mx["premium_check"] or "—",
+                "Strategy": r["strategy"], "What it means": strategy_short(r["strategy"]),
+                "Insurance (buy)": hedge, "Max loss / share": maxloss,
+                "Breakeven": _m(mx["breakeven"]), "Spot": _m(r["spot"]),
+                "Exit on a close": (("below" if side == "put" else "above") + f" ₹{mx['spot_stop']:,.0f} "
+                                    f"({mx['stop_reason']})") if pd.notna(mx["spot_stop"]) else "",
+                "Buy back at": f"₹{mx['premium_stop']:,.2f} ({stop:g}× premium)" if pd.notna(mx["premium_stop"]) else "",
+                "Book profit at": _m(mx["target"]), "Trend": r["state"],
+            })
+            meta_rows.append({"stock": r["stock"], "side": side, "expiry": expiry.isoformat(), "strike": strike,
+                              "premium": prem, "src": "you" if src == "you" else "model",
+                              "model_strike": float(r["strike"])})
+        view = pd.DataFrame(rows)
+        st.session_state["os_quote_rows"] = meta_rows
+        cfg = {
+            "Strike": st.column_config.NumberColumn(
+                "Strike ✏️", format="localized", min_value=0.0,
+                help="Type the listed strike you will sell (from your broker's option chain). Starts at the model's "
+                     "strike for the chosen chance of expiring worthless, rounded to a typical NSE strike gap."),
+            "Month": st.column_config.TextColumn("Month", help="Contract month and its expiry day."),
+            "Premium": st.column_config.NumberColumn(
+                "Premium ✏️", format="localized", min_value=0.0,
+                help="Type the real premium (per share) from your broker. Until then it is a model estimate. "
+                     "Clear both Strike and Premium to go back to the model."),
+            "Numbers from": st.column_config.TextColumn(help="Model estimate, or the numbers you typed (and when)."),
+            "Edge": st.column_config.TextColumn(help=EDGE_HELP),
+            "Probability of profit": st.column_config.TextColumn(
+                help="Chance the trade is in profit at expiry: the price must stay above the breakeven "
+                     "(strike − premium) for a put, below it (strike + premium) for a call. Worked out from the "
+                     "volatility your premium implies. For the sold option alone; with insurance it is a little "
+                     "lower. Exiting early on the stop turns some of these into small losses."),
+            "Chance OTM": st.column_config.TextColumn(
+                help="Chance the option expires worthless (price stays beyond the strike), worked out from the "
+                     "strike and premium."),
+            "Premium vs stock's moves": st.column_config.TextColumn(
+                help="Volatility your premium implies vs how much the stock has actually moved (60 days). Rich = "
+                     "you are paid more than the stock's usual moves justify (good for sellers); Thin = less."),
+            "What it means": st.column_config.TextColumn(width=640),
+            "Insurance (buy)": st.column_config.TextColumn(
+                help="For spreads: the option to buy so the loss is capped, about 5% away, priced at the same "
+                     "volatility. Check its real price in your broker."),
+            "Max loss / share": st.column_config.TextColumn(
+                help="Spreads: gap between the two strikes minus the net premium kept. Naked options have no cap."),
+        }
+        st.data_editor(view, hide_index=True, width="stretch", key=f"os_quotes_{state.version('os_quotes_ver')}",
+                       height=(min(len(view), 20) + 1) * 35 + 3, column_config=cfg,
+                       disabled=[c for c in view.columns if c not in ("Strike", "Premium")])
+        b1, b2 = st.columns([1, 3])
+        if b1.button("Reset to model numbers", key="os_quotes_reset",
+                     help="Forget the strikes and premiums typed for this expiry month."):
+            q = _load_quotes()
+            _save_quotes(q[q["expiry"] != expiry], today)
+            state.bump("os_quotes_ver")
+            st.rerun()
+        b2.caption("Per share. Edit **Strike ✏️** and **Premium ✏️** with the real numbers from your broker — they "
+                   "are saved for this month. **Edge**: ✅ made money in the 2-year test of this rule on this stock; "
+                   "🟡 made money but won less often than the target; ⏳ wait — results fall before expiry. "
+                   "**Exit on a close**: the 200 DMA or your strike, whichever comes first; also close or roll if a "
+                   "new strike is listed beyond yours. Naked puts only on large caps at prices you would happily "
+                   "buy at (your rules).")
+        with st.expander("What the strategies and columns mean"):
+            st.markdown(
+                "\n".join(f"- **{k}** — {v}" for k, v in STRATEGY_MEANING.items())
+                + "\n- **Edge** — " + EDGE_HELP
+                + "\n- **Probability of profit** — the chance the trade is in profit at expiry: the price has to "
+                  "stay above the breakeven (strike − premium) for a put, or below it (strike + premium) for a "
+                  "call. **Chance OTM** is the chance it expires worthless (price beyond the strike). Both come "
+                  "from the volatility your premium implies, so type the real premium for real numbers."
+                + "\n- **Premium vs stock's moves** — *Rich*: the premium pays for bigger moves than the stock "
+                  "usually makes (good for a seller); *Thin*: it pays for less."
+                + "\n- **Insurance (buy)** and **Max loss / share** — for spreads: the option to buy so the loss is "
+                  "capped, and the most you can lose per share (gap between the strikes − net premium kept).")
+        with st.expander(f"Past results and exit rules for each trade ({len(view)})"):
+            det = pd.DataFrame({
+                "Stock": trade["stock"].values, "Sell": view["Sell"].values,
+                "Past trades": trade["bt_trades"].map(lambda v: f"{int(v)}").values,
+                "Won with the stop": trade["bt_win_rate"].map(lambda v: _p(v, 0)).values,
+                "Won if held to expiry": trade["bt_expiry_win_rate"].map(lambda v: _p(v, 0)).values,
+                "Avg win / share": trade["bt_avg_win"].map(_m).values,
+                "Avg loss / share": trade["bt_avg_loss"].abs().map(_m).values,
+                "Avg result / trade": trade["bt_expectancy"].map(_m).values,
+                "% of premium kept": trade["bt_expectancy_pct_prem"].map(lambda v: _p(v, 0)).values,
+                "Exit on a close": view["Exit on a close"].values,
+                "Exit if option reaches": view["Buy back at"].values,
+                "Results": [(f"{pd.Timestamp(x):%d-%b} — inside this expiry, sell after them"
+                             if w else (f"{pd.Timestamp(x):%d-%b}" if pd.notna(pd.to_datetime(x, errors='coerce'))
+                                        else ""))
+                            for x, w in zip(_dma.normalise_market(market).set_index("stock")
+                                            .reindex(trade["stock"])["next_results"].values,
+                                            trade["_wait"].values)],
+            })
+            plain_table(det, key="tbl_option_scan_details", full_height=len(det) <= 25)
+            st.caption("From replaying the rule on the stock's last 2 years with model premiums (per share). "
+                       "**Avg result / trade** = what the rule made on average per trade after losses — the number "
+                       "that has to be positive. **% of premium kept** = that average as a share of the premium. "
+                       "Also exit if a new strike is listed beyond yours.")
     else:
-        st.info("No F&O stock passes right now — every candidate either lacks a clear trend or lost money on its "
-                "own history with these settings. That is the scan doing its job.")
+        st.info("No F&O stock passes right now — every candidate either lacks a clear trend, sits near its lifetime "
+                "high or lost money on its own history with these settings. That is the scan doing its job.")
     skipped = res[res["strategy"] == "Skip"]
     if not skipped.empty:
         with st.expander(f"Skipped F&O stocks ({len(skipped)}) and why"):
-            sv = pd.DataFrame({"Stock": skipped["stock"], "Trend": skipped["state"],
+            sv = pd.DataFrame({"Stock": skipped["stock"], "Trend": skipped["state"].fillna(""),
                                "Why": skipped["why"], "Edge": skipped["edge"].fillna("")})
             plain_table(sv, key="tbl_option_scan_skipped", full_height=len(sv) <= 25)
 

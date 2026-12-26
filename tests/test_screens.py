@@ -2233,3 +2233,82 @@ def test_v324_scans_option_selling_section(monkeypatch):
     at.selectbox(key="os_prob").set_value(0.95)
     at.run()
     assert not at.exception
+
+
+def test_v325_option_scan_editable_strike_premium_and_filters(monkeypatch):
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    import streamlit as st
+
+    import core.option_scan as osc
+    from core import expiry as ex
+
+    st.cache_data.clear()
+    store = _v323_setup(monkeypatch)
+
+    def fake_scan(stock, closes, row, **kw):
+        return {"stock": stock, "state": "Pullback in an uptrend", "strategy": "Bull put spread", "side": "put",
+                "edge": osc.EDGE_STRONG, "why": "test", "spot": float(closes.iloc[-1]), "hv": 25.0, "strike": 120.0,
+                "premium": 1.2, "prob_otm": 91.0, "tau": kw["horizon"] / 252, "index": False, "dma200": 125.0,
+                "wait": False, "bt_trades": 120, "bt_win_rate": 82.0, "bt_expiry_win_rate": 90.0,
+                "bt_avg_win": 0.6, "bt_avg_loss": -1.4, "bt_expectancy": 0.2, "bt_expectancy_pct_prem": 18.0}
+
+    monkeypatch.setattr(osc, "scan_stock", fake_scan)
+    at = app("screens/scans.py")
+    next(b for b in at.button if b.key == "dma_fetch_now").click()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    today = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    assert at.selectbox(key="os_expiry").value == ex.next_month_expiry(today).isoformat()   # next month by default
+    # REDCO trades ~11% below its high, so the default 20% lifetime-high filter leaves it out
+    sk = next(f.value for f in at.dataframe if "Why" in f.value.columns and "REDCO" in set(f.value["Stock"]))
+    r = sk.set_index("Stock").loc["REDCO"]
+    assert r["Edge"] == "Near lifetime high" and "below its 2-year high" in r["Why"] and "20%" in r["Why"]
+    assert not [e for e in at.get("data_editor") if "Premium" in e.value.columns]
+
+    at.number_input(key="os_ath_drop").set_value(0)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    ed = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
+    cols = list(ed.value.columns)
+    assert cols.index("Strike") + 1 == cols.index("Month")                # month right after the strike
+    assert cols.index("Edge") + 1 == cols.index("Probability of profit")  # probability of profit beside Edge
+    v = ed.value.set_index("Stock").loc["REDCO"]
+    nxt = ex.next_month_expiry(today)
+    assert v["Strike"] == 120.0 and v["Numbers from"] == "Model estimate" and v["Month"].startswith(f"{nxt:%b-%Y}")
+    assert v["Edge"] == osc.EDGE_STRONG and v["Probability of profit"].endswith("%")
+    assert "insurance" in v["What it means"] and "loss capped" in v["What it means"]
+    assert "PE ≈ ₹" in v["Insurance (buy)"]
+    assert v["Max loss / share"].startswith("₹")
+    assert v["Exit on a close"] == "below ₹125 (200 DMA)"
+    model_prem, model_otm = float(v["Premium"]), v["Chance OTM"]
+
+    # type the real premium: saved for this month, every derived column follows it
+    at.session_state[ed.key] = {"edited_rows": {0: {"Premium": 2.5}}, "added_rows": [], "deleted_rows": []}
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    q = store.load_frame("owner", "option_quotes")
+    assert q is not None and len(q) == 1 and q["premium"].iloc[0] == 2.5 and q["strike"].iloc[0] == 120.0
+    ed2 = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
+    assert ed2.key != ed.key
+    v2 = ed2.value.set_index("Stock").loc["REDCO"]
+    assert v2["Premium"] == 2.5 and v2["Numbers from"].startswith("You") and v2["Chance OTM"] != model_otm
+    det = next(f.value for f in at.dataframe if "Exit if option reaches" in f.value.columns)
+    assert det.set_index("Stock").at["REDCO", "Exit if option reaches"] == "₹5.00 (2× premium)"
+    assert det.set_index("Stock").at["REDCO", "Past trades"] == "120"
+
+    # change only the strike: the premium goes back to the model's estimate for the new strike
+    at.session_state[ed2.key] = {"edited_rows": {0: {"Strike": 110.0}}, "added_rows": [], "deleted_rows": []}
+    at.run()
+    ed3 = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
+    v3 = ed3.value.set_index("Stock").loc["REDCO"]
+    assert v3["Strike"] == 110.0 and v3["Numbers from"].startswith("Your strike, model premium")
+    assert float(v3["Premium"]) < model_prem                               # further out of the money: cheaper
+
+    next(b for b in at.button if b.key == "os_quotes_reset").click()
+    at.run()
+    ed4 = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
+    assert ed4.value.set_index("Stock").at["REDCO", "Numbers from"] == "Model estimate"
+    q = store.load_frame("owner", "option_quotes")
+    assert q is None or q.empty

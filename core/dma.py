@@ -38,7 +38,10 @@ MARKET_COLUMNS = ["stock", "symbol", "last_close", "last_date", "dma200", "pct_v
                   "candle_date", "day_open", "day_high", "day_low", "prev_high", "prev_low",
                   "red_streak", "green_streak", "streak_change_pct", "low_break_days", "high_break_days",
                   # current market price (separate quick fetch)
-                  "cmp", "cmp_time"]
+                  "cmp", "cmp_time",
+                  # lifetime (all-time) high: full history re-checked monthly, topped up from daily highs
+                  "ath", "ath_date", "ath_source", "ath_checked", "pct_below_ath"]
+ATH_RECHECK_DAYS = 30
 
 # Trend of the 200 DMA: its change over the last SLOPE_SESSIONS sessions
 SLOPE_SESSIONS = 20
@@ -226,6 +229,71 @@ def yf_fetcher(symbol: str, period: str = HISTORY_PERIOD) -> pd.DataFrame:
     return hist[[c for c in ("Open", "High", "Low", "Close") if c in hist.columns]]
 
 
+def yf_ath_fetcher(symbol: str) -> tuple[float, pd.Timestamp]:
+    """Lifetime high from Yahoo's full monthly history (split-adjusted). (nan, NaT) when unavailable."""
+    import yfinance as yf
+
+    hist = yf.Ticker(symbol).history(period="max", interval="1mo", auto_adjust=False)
+    if hist is None or hist.empty or "High" not in hist.columns:
+        return float("nan"), pd.NaT
+    hi = pd.to_numeric(hist["High"], errors="coerce").dropna()
+    hi = hi[hi > 0]
+    if hi.empty:
+        return float("nan"), pd.NaT
+    when = pd.Timestamp(hi.idxmax())
+    if when.tzinfo is not None:
+        when = when.tz_localize(None)
+    return float(hi.max()), when.normalize()
+
+
+def _highs(data) -> pd.Series:
+    """Daily highs from an OHLC frame (closes when there is no High column)."""
+    if isinstance(data, pd.DataFrame):
+        col = "High" if "High" in data.columns else ("Close" if "Close" in data.columns else None)
+        if col is None:
+            return pd.Series(dtype=float)
+        return pd.to_numeric(data[col], errors="coerce").dropna()
+    return pd.to_numeric(pd.Series(data), errors="coerce").dropna()
+
+
+def update_ath(mk: pd.DataFrame, stock: str, data, used: str, now, ath_fetcher=None) -> None:
+    """Keep the lifetime high current: the larger of the stored high, the latest daily highs and (at most
+    once every ATH_RECHECK_DAYS) Yahoo's full history. Never raises."""
+    prev = pd.to_numeric(mk.at[stock, "ath"], errors="coerce")
+    prev_date = pd.to_datetime(mk.at[stock, "ath_date"], errors="coerce")
+    src = str(mk.at[stock, "ath_source"]) if pd.notna(mk.at[stock, "ath_source"]) else ""
+    checked = pd.to_datetime(mk.at[stock, "ath_checked"], errors="coerce")
+    best, best_date = (float(prev), prev_date) if pd.notna(prev) else (float("nan"), pd.NaT)
+    highs = _highs(data)
+    if not highs.empty:
+        h, d = float(highs.max()), pd.Timestamp(highs.idxmax())
+        if d.tzinfo is not None:
+            d = d.tz_localize(None)
+        if not (best >= h):
+            best, best_date = h, d.normalize()
+            if not src:
+                src = "2-year high"
+    due = pd.isna(checked) or (pd.Timestamp(now) - checked).days >= ATH_RECHECK_DAYS
+    if ath_fetcher is not None and due:
+        try:
+            h, d = ath_fetcher(used)
+            mk.at[stock, "ath_checked"] = pd.Timestamp(now).normalize()
+            if pd.notna(h):
+                src = "Lifetime"
+                if not (best >= float(h)):
+                    best, best_date = float(h), pd.Timestamp(d) if pd.notna(d) else pd.NaT
+        except Exception:  # noqa: BLE001 - optional extra, never fails the refresh
+            pass
+    if pd.isna(best):
+        return
+    mk.at[stock, "ath"] = round(best, 2)
+    mk.at[stock, "ath_date"] = best_date
+    mk.at[stock, "ath_source"] = src or "2-year high"
+    last = pd.to_numeric(mk.at[stock, "last_close"], errors="coerce")
+    if pd.notna(last) and best > 0:
+        mk.at[stock, "pct_below_ath"] = round((best - float(last)) / best * 100, 2)
+
+
 def yf_quote_fetcher(symbol: str) -> pd.DataFrame:
     """The last few daily candles; during market hours the latest one is today's, so its close is the
     current price (Yahoo's NSE quotes can be delayed by about 15 minutes)."""
@@ -396,10 +464,13 @@ def resolve_closes(stock: str, typed: str | None, typed_by_user: bool, remembere
 def refresh(stocks: list[str], market: pd.DataFrame | None, fetcher: Fetcher | None = None,
             pause: float = 0.6, now: dt.datetime | None = None,
             results_fetcher: Callable[[str], pd.Timestamp] | None = None,
-            tickers: dict | None = None, searcher=None) -> tuple[pd.DataFrame, dict]:
+            tickers: dict | None = None, searcher=None, ath_fetcher=None) -> tuple[pd.DataFrame, dict]:
     """Fetch and compute the 200 DMA for `stocks`. Returns the updated market frame and a summary
-    {ok: [...], failed: {stock: reason}, skipped: [...]}. Rows for stocks not in `stocks` are kept."""
+    {ok: [...], failed: {stock: reason}, skipped: [...]}. Rows for stocks not in `stocks` are kept.
+    The lifetime high uses Yahoo's full history only on the live data path (or a given ath_fetcher)."""
     mk = normalise_market(market).set_index("stock")
+    if ath_fetcher is None and fetcher in (None, yf_fetcher):
+        ath_fetcher = yf_ath_fetcher
     now = now or dt.datetime.now()
     summary: dict = {"ok": [], "failed": {}, "skipped": [], "histories": {}}
     for i, stock in enumerate(sorted({str(s).strip().upper() for s in stocks if str(s).strip()})):
@@ -454,6 +525,7 @@ def refresh(stocks: list[str], market: pd.DataFrame | None, fetcher: Fetcher | N
         mk.at[stock, "symbol"] = used
         mk.at[stock, "symbol_source"] = "you" if by_user else src
         mk.at[stock, "status"] = "OK"
+        update_ath(mk, stock, data, used, now, ath_fetcher)
         # next results date: keep a date the user typed; otherwise try Yahoo's calendar
         if str(mk.at[stock, "results_source"]) != "you":
             try:

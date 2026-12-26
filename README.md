@@ -178,6 +178,30 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.25
+
+- **Scans → Option-selling scan: Strike ✏️ and Premium ✏️ are editable.** Type the real strike and
+  premium from your broker's option chain; the row is worked out again from your numbers: the volatility
+  the premium implies, **Chance OTM**, **Probability of profit** (beyond the breakeven), the insurance leg
+  and maximum loss for spreads, the stop prices and the book-profit price. Typed numbers are saved per
+  stock and expiry month ("Numbers from" shows Model estimate / You · date); **Reset to model numbers**
+  forgets them. Live option prices are not fetched: NSE's website terms forbid automated data collection,
+  and a broker API would need a paid plan or a daily login.
+- **Next-month expiry by default.** An **Expiry month** setting lists the next NSE monthly expiries
+  (last Tuesday, or the trading day before when that is a holiday — the 2027 holiday list is built in,
+  so January 2027 expires on Monday 25-Jan). Sessions to expiry, the past test and the results check all
+  use the chosen month, and a **Month** column follows the strike.
+- **Lifetime-high filter**: only stocks at least 20% (adjustable, 0 = off) below their lifetime high are
+  scanned; the others are listed under Skipped with the high and its month. Indices are exempt unless
+  ticked. The evening fetch now stores each stock's lifetime high (Yahoo's full monthly history, re-checked
+  every 30 days and topped up from the daily highs); until then the 2-year high stands in.
+- **Clearer columns**: Edge now reads "✅ Made money in past test" / "🟡 Made money, but won less often than
+  the target" / "⏳ … wait — results DD-Mon", with **Probability of profit** right beside it; **What it means**
+  explains naked puts, bull put spreads and bear call spreads in plain words; **Premium vs stock's moves**
+  says whether the premium is rich or thin against the stock's own volatility.
+- The per-stock past results and exit rules moved into a collapsible **table** (past trades, win rates,
+  average win and loss, average result per trade, exit on a close, exit if the option reaches, results).
+
 ## What's new in v3.24
 
 - **Scans → Option-selling scan** (first section). For each F&O stock: the side from the trend (puts above a

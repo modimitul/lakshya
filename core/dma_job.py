@@ -24,7 +24,8 @@ SHARED = "_shared"
 
 
 def run(dry_run: bool = False, fetcher=None, pause: float = 0.6, results_fetcher=None,
-        include_watchlist: bool = True, extra: list[str] | None = None, searcher=None) -> dict:
+        include_watchlist: bool = True, extra: list[str] | None = None, searcher=None,
+        ath_fetcher=None) -> dict:
     """Refresh the 200 DMA for all owners' held Equity/ETF stocks plus the Stocks Management
     equities (put candidates not held yet)."""
     slugs = [u["slug"] for u in store.load_users()]
@@ -42,7 +43,7 @@ def run(dry_run: bool = False, fetcher=None, pause: float = 0.6, results_fetcher
              len(watch - held_set), len(stocks), " [dry run]" if dry_run else "")
     market, summary = refresh(stocks, store.load_frame(SHARED, "market_dma"), fetcher=fetcher, pause=pause,
                               results_fetcher=results_fetcher, tickers=listed_tickers(stock_list),
-                              searcher=searcher)
+                              searcher=searcher, ath_fetcher=ath_fetcher)
     summary["updated_lots"] = {}
     summary["tickers_filled"] = []
     histories = summary.pop("histories", {})
