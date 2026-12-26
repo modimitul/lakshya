@@ -86,7 +86,8 @@ def stock_month_filter(df: pd.DataFrame | None, key: str, stock_col: str = "stoc
 def plain_table(df: pd.DataFrame | None, key: str | None = None, height: int | None = None,
                 full_height: bool = False) -> None:
     """Read-only table without filters. full_height=True sizes it to show every row
-    (no scroll bar); otherwise it caps at ~20 rows and scrolls.
+    (no scroll bar); otherwise it caps at ~20 rows and scrolls. With a `key`, a ⚙ Columns button lets
+    the signed-in user choose which columns come first and which to hide (saved per login).
 
     Rows whose first column says "Grand Total" (or "Total") are pinned: they render as a
     separate strip right below the table, so sorting any column never moves them."""
@@ -95,6 +96,10 @@ def plain_table(df: pd.DataFrame | None, key: str | None = None, height: int | N
         return
     first = df.iloc[:, 0].astype(str).str.strip()
     total_mask = first.isin(("Grand Total", "Total"))
+    from .columns import arrange
+    layout = arrange(key, df.columns)          # the ⚙ Columns button; None = usual order
+    if layout:
+        df = df[layout]
     totals = df[total_mask]
     body = df[~total_mask] if (total_mask.any() and not total_mask.all()) else df
     if height is None:

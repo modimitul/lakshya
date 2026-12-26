@@ -12,6 +12,7 @@ import pandas as pd
 import streamlit as st
 
 from core import state, store
+from core.columns import data_editor as col_editor
 from core.parse import MARKETCAP_OPTIONS, Workbook, clean_stock_list, stocklist_template_bytes
 
 SHARED = "_shared"
@@ -136,7 +137,7 @@ grid = pd.DataFrame({
                       dtype="string"),
     "Price check": pd.Series([_price_check(n) for n in saved["stock"]], dtype="string"),
 })
-edited = st.data_editor(
+edited = col_editor("stocks_management", 
     grid, hide_index=True, width="stretch", num_rows="dynamic",
     height=min(len(grid) + 2, 18) * 35 + 3,
     key=f"stocks_editor_{state.version('stocks_version')}",

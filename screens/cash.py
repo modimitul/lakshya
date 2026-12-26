@@ -9,6 +9,7 @@ import pandas as pd
 import streamlit as st
 
 from core import state
+from core.columns import data_editor as col_editor
 from core.cash import (
     FLOWS_COLUMNS,
     FLOWS_HEADERS,
@@ -99,7 +100,7 @@ def _dataset(title: str, caption: str, frame_key: str, columns: list[str], heade
                                    "(01-Apr, AUG_2023, 01-Dec-18 …).")
         else:
             column_config[col] = st.column_config.NumberColumn(headers[col], format="%.2f")
-    edited = st.data_editor(
+    edited = col_editor(f"cash_{frame_key}", 
         grid,
         key=f"{frame_key}_editor_{len(grid)}",
         num_rows="dynamic",
@@ -182,7 +183,7 @@ def _monthly_dataset() -> None:
     auto = trading_book_monthly(state.get_frame("trades"), state.get_frame("capital"))
     grid = merged_monthly(state.get_frame(frame_key), auto)
     _sig = abs(hash(tuple(grid["month"].astype(str)) + tuple(grid["source"]))) % 100000
-    edited = st.data_editor(
+    edited = col_editor("cash_monthly_ledger", 
         grid,
         key=f"{frame_key}_editor_{len(grid)}_{_sig}",
         num_rows="dynamic",

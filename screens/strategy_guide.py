@@ -2,6 +2,7 @@
 
 import streamlit as st
 
+from core.filters import plain_table
 from core.strategies import strategies_frame
 
 st.title("Strategy Guide")
@@ -15,5 +16,5 @@ if query.strip():
     frame = frame[frame.apply(lambda row: needle in " ".join(str(v).lower() for v in row), axis=1)]
     if frame.empty:
         st.info("No strategy matches that search.")
-st.dataframe(frame, hide_index=True, width="stretch", height=(len(frame) + 1) * 35 + 3)
+plain_table(frame, key="strategy_guide", full_height=True)
 st.page_link("screens/trading_input.py", label="Go to Trading Book", icon="📒")

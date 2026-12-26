@@ -2312,3 +2312,31 @@ def test_v325_option_scan_editable_strike_premium_and_filters(monkeypatch):
     assert ed4.value.set_index("Stock").at["REDCO", "Numbers from"] == "Model estimate"
     q = store.load_frame("owner", "option_quotes")
     assert q is None or q.empty
+
+
+def test_v325_column_layouts_saved_per_login():
+    at = app("screens/strategy_guide.py")
+    cols = list(at.dataframe[0].value.columns)
+    assert cols == ["Strategy", "Definition", "Bull / Bear / Neutral"]
+    at.multiselect(key="colfirst_strategy_guide").set_value(["Bull / Bear / Neutral"]).run()
+    at.multiselect(key="colhide_strategy_guide").set_value(["Definition"]).run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert list(at.dataframe[0].value.columns) == ["Bull / Bear / Neutral", "Strategy"]
+    # a new session (next login) shows the same layout
+    at2 = app("screens/strategy_guide.py")
+    assert list(at2.dataframe[0].value.columns) == ["Bull / Bear / Neutral", "Strategy"]
+    assert at2.multiselect(key="colfirst_strategy_guide").value == ["Bull / Bear / Neutral"]
+    # editable tables keep every column in the data and only change what is shown
+    at2.switch_page("screens/stocks.py").run()
+    at2.multiselect(key="colfirst_stocks_management").set_value(["Ticker", "F&O"]).run()
+    assert not at2.exception, [e.value for e in at2.exception]
+    ed = next(e for e in at2.get("data_editor") if "Ticker" in e.value.columns)
+    assert list(ed.proto.column_order)[:3] == ["Ticker", "F&O", "Delete"]
+    assert {"Stock", "Ticker", "F&O"} <= set(ed.value.columns)
+    # reset goes back to the usual order
+    at2.switch_page("screens/strategy_guide.py").run()
+    next(b for b in at2.button if b.key == "colreset_strategy_guide").click()
+    at2.run()
+    assert list(at2.dataframe[0].value.columns) == cols
+    at3 = app("screens/strategy_guide.py")
+    assert list(at3.dataframe[0].value.columns) == cols

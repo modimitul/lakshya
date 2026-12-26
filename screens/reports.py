@@ -5,6 +5,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from core import state, store
+from core.columns import data_editor as col_editor
 from core.benchmarks import Z_COLUMN, cagr_table, comparison_table, get_monthly, period_label
 from core.filters import plain_table, stock_month_filter
 from core.formatting import inr, pct
@@ -499,7 +500,7 @@ with trading_tab:
                     if dcol in disp.columns:
                         disp[dcol] = pd.to_datetime(disp[dcol], errors="coerce").dt.strftime("%d-%b-%y")
                 disp.insert(0, "Remove", False)
-                log_edited = st.data_editor(
+                log_edited = col_editor("trade_log", 
                     disp, hide_index=True, width="stretch",
                     height=min(len(disp) + 1, 20) * 35 + 3,
                     disabled=[c for c in disp.columns if c != "Remove"],

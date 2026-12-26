@@ -10,6 +10,7 @@ import pandas as pd
 import streamlit as st
 
 from core import state, store
+from core.columns import data_editor as col_editor
 from core.filters import plain_table
 from core.formatting import inr
 
@@ -333,7 +334,7 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
             "Max loss / share": st.column_config.TextColumn(
                 help="Spreads: gap between the two strikes minus the net premium kept. Naked options have no cap."),
         }
-        st.data_editor(view, hide_index=True, width="stretch", key=f"os_quotes_{state.version('os_quotes_ver')}",
+        col_editor("option_scan", view, hide_index=True, width="stretch", key=f"os_quotes_{state.version('os_quotes_ver')}",
                        height=(min(len(view), 20) + 1) * 35 + 3, column_config=cfg,
                        disabled=[c for c in view.columns if c not in ("Strike", "Premium")])
         b1, b2 = st.columns([1, 3])
@@ -670,7 +671,7 @@ def _dma_section() -> None:
         status["put_ready"] = [_dma.put_ready(r, fno=fno) for r in status.to_dict("records")]
         status["status"] = status["status"].fillna("Not fetched yet")
         ro = [c for c in status.columns if c not in ("symbol", "next_results")]
-        s_edit = st.data_editor(
+        s_edit = col_editor("dma_symbols", 
             status, hide_index=True, width="stretch", disabled=ro,
             key=f"dma_symbols_{abs(hash(tuple(status['symbol'].astype(str)) + tuple(status['next_results'].astype(str)))) % 100000}",
             column_config={

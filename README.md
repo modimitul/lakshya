@@ -178,6 +178,20 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.26
+
+- **Arrange the columns of any table, saved for your login.** Every table with a ⚙ Columns button
+  (above its top-right corner) lets you pick the columns to show first — in the order you pick them —
+  and any columns to hide. The rest follow in their usual order. The layout is saved per login (not per
+  portfolio being viewed) and used every time that table is shown, on any device; **Reset to the usual
+  order** undoes it. Editable tables keep every column underneath, so saving works the same with
+  columns hidden. Streamlit's own drag-to-reorder still works for a quick look but is not remembered
+  (Streamlit does not report it back to the app).
+- Covers the Dashboard Reports tables, Home, Scans, Strategy Guide and the editable tables (Trading Book
+  trades and open positions, Investment Book entries, sales, remaining lots, open holdings and SIPs, Cash
+  Management, Stocks Management, Learnings, Benchmarks, User management, trade log, option scan, DMA
+  symbol list). Not covered: the two-column capital grid and short upload previews.
+
 ## What's new in v3.25
 
 - **Scans → Option-selling scan: Strike ✏️ and Premium ✏️ are editable.** Type the real strike and

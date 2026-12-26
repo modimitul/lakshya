@@ -10,6 +10,7 @@ import pandas as pd
 import streamlit as st
 
 from core import state
+from core.columns import data_editor as col_editor
 from core.learnings import (
     CHECK_COLUMNS,
     CHECK_HEADERS,
@@ -83,7 +84,7 @@ def _edit_grid(frame_key: str, df: pd.DataFrame, columns: list[str], headers: di
                    "checkbox + bin icon to delete one, then press Save.")
         cfg = {c: st.column_config.TextColumn(headers[c], width=(widths or {}).get(c, "large")) for c in columns}
         cfg.update(extra_cfg or {})
-        edited = st.data_editor(
+        edited = col_editor(f"learn_{frame_key}", 
             df, key=f"{frame_key}_editor_{len(df)}_{abs(hash(tuple(df[columns[0]].astype(str)))) % 100000}",
             num_rows="dynamic", hide_index=True, width="stretch", column_config=cfg,
         )
@@ -134,7 +135,7 @@ with t_lessons:
         st.caption("Newest first; grouped by section.")
 
     with st.expander("Edit lessons (change or delete rows)"):
-        n_edit = st.data_editor(
+        n_edit = col_editor("learn_notes", 
             notes, key=f"learn_notes_editor_{len(notes)}_{abs(hash(tuple(notes['topic']))) % 100000}",
             num_rows="dynamic", hide_index=True, width="stretch",
             column_config={

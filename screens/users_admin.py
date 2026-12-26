@@ -6,6 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from core import ADMIN_SLUG, state, store
+from core.columns import data_editor as col_editor
 from core.crypto import hash_password, verify_password
 
 st.title("User management")
@@ -62,7 +63,7 @@ else:
         "Administrator": [u["slug"] == ADMIN_SLUG or bool(u.get("admin")) for u in users],
         "Has password": ["yes" if u.get("password_hash") else "not set (shared password still accepted)" for u in users],
     })
-    edited = st.data_editor(
+    edited = col_editor("users_admin", 
         grid, hide_index=True, width="stretch", height=(len(grid) + 1) * 35 + 3,
         disabled=["Username", "Has password"],
         key=f"users_grid_{len(users)}",

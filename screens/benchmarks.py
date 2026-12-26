@@ -4,6 +4,7 @@ import pandas as pd
 import streamlit as st
 
 from core import state
+from core.columns import data_editor as col_editor
 from core.benchmarks import (
     DEFAULT_COLUMNS,
     get_monthly,
@@ -65,7 +66,7 @@ with tab_edit:
     grid.insert(0, "Month", grid["month"])
     grid = grid.drop(columns=["month"])
     value_cols = [c for c in grid.columns if c != "Month"]
-    edited = st.data_editor(
+    edited = col_editor("benchmark_values", 
         grid, hide_index=True, width="stretch", num_rows="dynamic",
         height=min(len(grid) + 2, 20) * 35 + 3,
         key=f"bench_grid_{state.version('bench_grid_version')}",

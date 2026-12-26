@@ -1547,3 +1547,13 @@ def test_v325_results_against_chosen_expiry():
     if jan["strategy"] != "Skip":
         assert jan["wait"] and "20-Jan" in jan["edge"]                     # results before the January expiry
     assert {"tau", "index", "dma200"} <= set(jan)
+
+
+def test_v325_column_layout_order():
+    from core.columns import order
+
+    cols = ["Stock", "Qty", "Avg", "CMP", "Days held"]
+    assert order(cols, ["CMP", "Stock"], []) == ["CMP", "Stock", "Qty", "Avg", "Days held"]
+    assert order(cols, ["CMP"], ["Qty", "Avg"]) == ["CMP", "Stock", "Days held"]
+    assert order(cols, ["Gone", "Avg"], ["Missing"]) == ["Avg", "Stock", "Qty", "CMP", "Days held"]   # stale names skipped
+    assert order(cols, [], []) == cols

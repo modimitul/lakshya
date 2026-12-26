@@ -6,7 +6,8 @@ import pandas as pd
 import streamlit as st
 
 from core import state, store
-from core.filters import stock_month_filter
+from core.columns import data_editor as col_editor
+from core.filters import plain_table, stock_month_filter
 from core.formatting import inr
 from core.portfolio import entry_from_form, sale_from_form, sector_lookup_from_stocks
 from core.metrics import capital_frame, monthly_summary, months_in
@@ -130,7 +131,7 @@ if mode == "Upload a file":
                                  width="stretch", hide_index=True)
                 if not result.excluded.empty:
                     with st.expander(f"Excluded rows ({len(result.excluded)})"):
-                        st.dataframe(result.excluded, width="stretch", hide_index=True)
+                        plain_table(result.excluded, key="tb_upload_excluded")
 else:
     st.caption("Pick the type first; the form adapts. P&L, gross profit, investment and ROI are calculated for you.")
     t1, t2 = st.columns([1, 2])
@@ -438,7 +439,7 @@ if trades is not None and not trades.empty:
                 help=f"Option price to exit at. Sold options: {stop_mult:.1f}× the premium received (buy back). "
                      "Bought options: half the premium paid (sell). Also close or roll the session a new strike "
                      "is listed beyond your short, or the underlying breaks its 200-day moving average.")
-            open_edited = st.data_editor(
+            open_edited = col_editor("tb_open_positions", 
                 open_grid, hide_index=True, width="stretch", height=min(len(open_grid) + 1, 10) * 35 + 3,
                 disabled=["gross_profit", "roi"] + RISK_COLUMNS,
                 key=(f"open_positions_{state.version('capital_version')}_{len(open_order)}_"
@@ -544,7 +545,7 @@ if trades is not None and not trades.empty:
         cfg["To investment"] = st.column_config.CheckboxColumn(
             "To investment", help="Tick rows that are really long-term investments (entered here by mistake), "
                                   "then press 'Move to Investment Book'.")
-        edited = st.data_editor(
+        edited = col_editor("tb_trades", 
             grid, hide_index=True, width="stretch", height=min(len(grid) + 1, 14) * 35 + 3,
             disabled=["gross_profit", "roi"], key=f"trade_list_{state.version('capital_version')}_{focus_label or 'all'}_{len(order)}_{hash(tuple(order)) & 0xffff}",
             column_config=cfg,

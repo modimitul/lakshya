@@ -6,6 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from core import state, store
+from core.columns import data_editor as col_editor
 from core.filters import plain_table, stock_month_filter
 from core.formatting import inr
 from core.parse import apply_grid_edits, cell_changed
@@ -197,7 +198,7 @@ elif mode == "Record a sale":
                 "Sell price": pd.to_numeric(entries.loc[s_order, "buy"], errors="coerce"),
                 "Sale value": pd.to_numeric(entries.loc[s_order, "cost"], errors="coerce"),
             })
-            sedited = st.data_editor(
+            sedited = col_editor("ib_sales", 
                 sgrid, hide_index=True, width="stretch", height=min(len(sgrid) + 1, 10) * 35 + 3,
                 disabled=["Sold in", "Stock", "Sector", "Qty", "Sell price", "Sale value"],
                 key=f"sales_list_{state.version('portfolio_version')}",
@@ -363,7 +364,7 @@ if entries is not None and not entries.empty:
                     "buy_price": pd.to_numeric(rem["buy_price"], errors="coerce"),
                     "cost": pd.to_numeric(rem["cost"], errors="coerce"),
                 })
-                redited = st.data_editor(
+                redited = col_editor("ib_remaining", 
                     rgrid, hide_index=True, width="stretch", height=min(len(rgrid) + 1, 14) * 35 + 3,
                     disabled=["month", "stock", "buy_price"],
                     key=f"remaining_grid_{state.version('portfolio_version')}_{abs(hash(tuple(rem_f.index))) % 100000}",
@@ -504,7 +505,7 @@ if entries is not None and not entries.empty:
             grid["gift_qty"] = pd.Series([float("nan")] * len(grid), index=grid.index, dtype="float64")
             grid["Remove"] = False
             sector_options = sorted(set(COMMON_SECTORS) | set(entries["sector"].dropna().astype(str))) if "sector" in entries.columns else COMMON_SECTORS
-            edited = st.data_editor(
+            edited = col_editor("ib_entries", 
                 grid, hide_index=True, width="stretch", height=min(len(grid) + 1, 14) * 35 + 3,
                 key=f"portfolio_list_{state.version('portfolio_version')}_{abs(hash(tuple(order))) % 100000}",
                 column_config={
@@ -805,7 +806,7 @@ if entries is not None and not entries.empty:
             ogrid["avg"] = ogrid["cost"] / ogrid["qty"].where(ogrid["qty"] > 0)
             ogrid = ogrid[["stock", "sector", "qty", "cost", "avg", "sell_qty", "sell_price", "sell_charges", "sale_month"]]
             ogrid["Remove"] = False
-            oedited = st.data_editor(
+            oedited = col_editor("ib_open_holdings", 
                 ogrid, hide_index=True, width="stretch", height=min(len(ogrid) + 1, 14) * 35 + 3,
                 disabled=["stock", "qty", "cost", "avg"],
                 key=f"open_holdings_{state.version('portfolio_version')}_{len(ogrid)}_{hash(tuple(ogrid['stock'])) & 0xffff}",
@@ -955,7 +956,7 @@ with st.expander(f"SIP plans — auto-post monthly instalments ({n_active} activ
     sip_grid["active"] = sip_grid["active"] > 0
     sip_grid["next_due"] = [str(next_due(r) or "—") for _, r in normalise_sips(sips).iterrows()] if not sips.empty else []
     sip_sector_options = sorted(set(COMMON_SECTORS) | set(sips["sector"].dropna().astype(str)))
-    edited_sips = st.data_editor(
+    edited_sips = col_editor("ib_sips", 
         sip_grid, hide_index=True, width="stretch", num_rows="dynamic",
         key=f"sip_grid_{state.version('sips_version')}",
         column_config={
