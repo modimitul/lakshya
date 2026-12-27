@@ -178,11 +178,22 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.27
+
+- **⚙ Columns is now a short list with an Apply button.** Each column has a **Position** (type a new
+  number to move it there — typing 10 makes it 10th and shifts the old 10th along) and a **Show** tick
+  (untick to hide). Nothing changes until **Apply**, which saves once and redraws once — no more reruns
+  of the whole page on every click, which on slow pages could leave the table showing the old order.
+  "Saved layout in use ✓" under the list confirms a layout is saved for your login.
+- **Option-selling scan: new default column order** — Month, Stock, Spot, Strategy, Strike, Premium,
+  Probability of profit, Chance OTM, Max loss / share, **Insurance (buy)**, Breakeven, Exit on a close,
+  Buy back at, Book profit at, Trend, Premium vs stock's moves, What it means, Edge, then Sell and
+  Numbers from. Columns hidden with the earlier picker stay hidden.
+
 ## What's new in v3.26
 
 - **Arrange the columns of any table, saved for your login.** Every table with a ⚙ Columns button
-  (above its top-right corner) lets you pick the columns to show first — in the order you pick them —
-  and any columns to hide. The rest follow in their usual order. The layout is saved per login (not per
+  (above its top-right corner) lets you set the column order and hide columns (see v3.27 for how). The rest follow in their usual order. The layout is saved per login (not per
   portfolio being viewed) and used every time that table is shown, on any device; **Reset to the usual
   order** undoes it. Editable tables keep every column underneath, so saving works the same with
   columns hidden. Streamlit's own drag-to-reorder still works for a quick look but is not remembered

@@ -1557,3 +1557,14 @@ def test_v325_column_layout_order():
     assert order(cols, ["CMP"], ["Qty", "Avg"]) == ["CMP", "Stock", "Days held"]
     assert order(cols, ["Gone", "Avg"], ["Missing"]) == ["Avg", "Stock", "Qty", "CMP", "Days held"]   # stale names skipped
     assert order(cols, [], []) == cols
+    from core.columns import apply_moves, full_order
+
+    assert full_order(cols, ["CMP", "Old"]) == ["CMP", "Stock", "Qty", "Avg", "Days held"]
+    assert apply_moves(cols, {"Days held": 2}) == ["Stock", "Days held", "Qty", "Avg", "CMP"]
+    assert apply_moves(cols, {"Qty": 4}) == ["Stock", "Avg", "CMP", "Qty", "Days held"]
+    assert apply_moves(cols, {"CMP": 1, "Days held": 2}) == ["CMP", "Days held", "Stock", "Qty", "Avg"]
+    assert apply_moves(cols, {"Stock": 99}) == ["Qty", "Avg", "CMP", "Days held", "Stock"]      # clamped to the end
+    # "put Insurance (buy) before Breakeven": type Breakeven's position for Insurance
+    scan = ["Month", "Stock", "Max loss / share", "Breakeven", "Exit on a close", "Insurance (buy)"]
+    assert apply_moves(scan, {"Insurance (buy)": 4}) == ["Month", "Stock", "Max loss / share", "Insurance (buy)",
+                                                         "Breakeven", "Exit on a close"]

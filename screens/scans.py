@@ -286,18 +286,19 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
             edge = r["edge"]
             if bool(r.get("wait", False)):
                 edge = edge.replace("⏳ Wait", "⏳ Made money in past test, but wait")
-            rows.append({
-                "Stock": r["stock"], "Sell": "Put" if side == "put" else "Call", "Strike": strike,
-                "Month": month_txt, "Premium": prem, "Numbers from": src_txt, "Edge": edge,
+            exit_txt = ((("below" if side == "put" else "above") + f" ₹{mx['spot_stop']:,.0f} "
+                         f"({mx['stop_reason']})") if pd.notna(mx["spot_stop"]) else "")
+            rows.append({          # default order (the ⚙ Columns button can change it per login)
+                "Month": month_txt, "Stock": r["stock"], "Spot": _m(r["spot"]), "Strategy": r["strategy"],
+                "Strike": strike, "Premium": prem,
                 "Probability of profit": _p(mx["pop"]), "Chance OTM": _p(mx["chance_otm"]),
-                "Premium vs stock's moves": mx["premium_check"] or "—",
-                "Strategy": r["strategy"], "What it means": strategy_short(r["strategy"]),
-                "Insurance (buy)": hedge, "Max loss / share": maxloss,
-                "Breakeven": _m(mx["breakeven"]), "Spot": _m(r["spot"]),
-                "Exit on a close": (("below" if side == "put" else "above") + f" ₹{mx['spot_stop']:,.0f} "
-                                    f"({mx['stop_reason']})") if pd.notna(mx["spot_stop"]) else "",
+                "Max loss / share": maxloss, "Insurance (buy)": hedge, "Breakeven": _m(mx["breakeven"]),
+                "Exit on a close": exit_txt,
                 "Buy back at": f"₹{mx['premium_stop']:,.2f} ({stop:g}× premium)" if pd.notna(mx["premium_stop"]) else "",
                 "Book profit at": _m(mx["target"]), "Trend": r["state"],
+                "Premium vs stock's moves": mx["premium_check"] or "—",
+                "What it means": strategy_short(r["strategy"]), "Edge": edge,
+                "Sell": "Put" if side == "put" else "Call", "Numbers from": src_txt,
             })
             meta_rows.append({"stock": r["stock"], "side": side, "expiry": expiry.isoformat(), "strike": strike,
                               "premium": prem, "src": "you" if src == "you" else "model",
@@ -334,7 +335,7 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
             "Max loss / share": st.column_config.TextColumn(
                 help="Spreads: gap between the two strikes minus the net premium kept. Naked options have no cap."),
         }
-        col_editor("option_scan", view, hide_index=True, width="stretch", key=f"os_quotes_{state.version('os_quotes_ver')}",
+        col_editor("option_scan_v2", view, legacy_id="option_scan", hide_index=True, width="stretch", key=f"os_quotes_{state.version('os_quotes_ver')}",
                        height=(min(len(view), 20) + 1) * 35 + 3, column_config=cfg,
                        disabled=[c for c in view.columns if c not in ("Strike", "Premium")])
         b1, b2 = st.columns([1, 3])

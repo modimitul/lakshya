@@ -20,6 +20,11 @@ def isolated_data_dir(tmp_path, monkeypatch):
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def _is_column_picker(frame) -> bool:
+    """The small Position / Column / Show grid inside each table's ⚙ Columns pop-up."""
+    return list(frame.value.columns) == ["Position", "Column", "Show"]
+
+
 def app(page=None):
     at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=90)
     at.run()
@@ -322,7 +327,7 @@ def test_open_positions_flow_and_dashboard_exclusion():
 def test_strategy_guide_page_renders():
     at = app("screens/strategy_guide.py")
     assert any(t.value == "Strategy Guide" for t in at.title)
-    frames = at.get("dataframe")
+    frames = [f for f in at.get("dataframe") if not _is_column_picker(f)]
     assert frames, "the strategies table should render"
     table = frames[0].value
     assert "Iron Condor" in set(table["Strategy"]) and len(table) >= 30
@@ -715,7 +720,7 @@ def test_benchmarks_screen_renders_and_dashboard_compares(tmp_path, monkeypatch)
     assert any(sh.value == "My returns vs benchmarks" for sh in at.subheader)
     by_label(at.radio, "Year basis").set_value("Financial (Apr–Mar)").run()
     assert not at.exception, [e.value for e in at.exception]
-    yearly_table = at.dataframe[0].value
+    yearly_table = [f for f in at.dataframe if not _is_column_picker(f)][0].value
     assert yearly_table["Year"].iloc[0].startswith("FY ")
 
 
@@ -2271,9 +2276,10 @@ def test_v325_option_scan_editable_strike_premium_and_filters(monkeypatch):
     at.run()
     assert not at.exception, [e.value for e in at.exception]
     ed = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
-    cols = list(ed.value.columns)
-    assert cols.index("Strike") + 1 == cols.index("Month")                # month right after the strike
-    assert cols.index("Edge") + 1 == cols.index("Probability of profit")  # probability of profit beside Edge
+    assert list(ed.value.columns) == [                                      # the order asked for (v3.27)
+        "Month", "Stock", "Spot", "Strategy", "Strike", "Premium", "Probability of profit", "Chance OTM",
+        "Max loss / share", "Insurance (buy)", "Breakeven", "Exit on a close", "Buy back at", "Book profit at",
+        "Trend", "Premium vs stock's moves", "What it means", "Edge", "Sell", "Numbers from"]
     v = ed.value.set_index("Stock").loc["REDCO"]
     nxt = ex.next_month_expiry(today)
     assert v["Strike"] == 120.0 and v["Numbers from"] == "Model estimate" and v["Month"].startswith(f"{nxt:%b-%Y}")
@@ -2315,28 +2321,37 @@ def test_v325_option_scan_editable_strike_premium_and_filters(monkeypatch):
 
 
 def test_v325_column_layouts_saved_per_login():
+    def apply(at, table, ver, edits):
+        at.session_state[f"colgrid_{table}_{ver}"] = {"edited_rows": edits, "added_rows": [], "deleted_rows": []}
+        next(b for b in at.button if b.key == f"colapply_{table}").click()
+        at.run()
+        assert not at.exception, [e.value for e in at.exception]
+
+    def guide(at):
+        return list(next(f.value for f in at.dataframe if "Column" not in f.value.columns).columns)
+
     at = app("screens/strategy_guide.py")
-    cols = list(at.dataframe[0].value.columns)
+    cols = guide(at)
     assert cols == ["Strategy", "Definition", "Bull / Bear / Neutral"]
-    at.multiselect(key="colfirst_strategy_guide").set_value(["Bull / Bear / Neutral"]).run()
-    at.multiselect(key="colhide_strategy_guide").set_value(["Definition"]).run()
-    assert not at.exception, [e.value for e in at.exception]
-    assert list(at.dataframe[0].value.columns) == ["Bull / Bear / Neutral", "Strategy"]
+    # move the 3rd column to position 1 and hide the 2nd, in one Apply
+    apply(at, "strategy_guide", 0, {2: {"Position": 1}, 1: {"Show": False}})
+    assert guide(at) == ["Bull / Bear / Neutral", "Strategy"]
     # a new session (next login) shows the same layout
     at2 = app("screens/strategy_guide.py")
-    assert list(at2.dataframe[0].value.columns) == ["Bull / Bear / Neutral", "Strategy"]
-    assert at2.multiselect(key="colfirst_strategy_guide").value == ["Bull / Bear / Neutral"]
+    assert guide(at2) == ["Bull / Bear / Neutral", "Strategy"]
     # editable tables keep every column in the data and only change what is shown
     at2.switch_page("screens/stocks.py").run()
-    at2.multiselect(key="colfirst_stocks_management").set_value(["Ticker", "F&O"]).run()
-    assert not at2.exception, [e.value for e in at2.exception]
     ed = next(e for e in at2.get("data_editor") if "Ticker" in e.value.columns)
-    assert list(ed.proto.column_order)[:3] == ["Ticker", "F&O", "Delete"]
-    assert {"Stock", "Ticker", "F&O"} <= set(ed.value.columns)
+    usual = list(ed.value.columns)
+    t = usual.index("Ticker")
+    apply(at2, "stocks_management", 0, {t: {"Position": 1}})
+    ed = next(e for e in at2.get("data_editor") if "Ticker" in e.value.columns)
+    assert list(ed.proto.column_order)[:2] == ["Ticker", usual[0]]
+    assert set(usual) <= set(ed.value.columns)
     # reset goes back to the usual order
     at2.switch_page("screens/strategy_guide.py").run()
     next(b for b in at2.button if b.key == "colreset_strategy_guide").click()
     at2.run()
-    assert list(at2.dataframe[0].value.columns) == cols
+    assert guide(at2) == cols
     at3 = app("screens/strategy_guide.py")
-    assert list(at3.dataframe[0].value.columns) == cols
+    assert guide(at3) == cols
