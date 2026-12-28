@@ -178,6 +178,28 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.28
+
+- **Real NSE option prices in the option-selling scan, from your screenshots or CSV.** The model's
+  premiums assume one volatility for every strike; the market prices each strike differently (in a
+  28-Dec Reliance chain, implied volatility ran from about 20% at the money to 37% for far puts), so
+  they could not match. Now, under **📷 Use real NSE option prices**, upload screenshots of NSE's option
+  chain page (or the page's own **Download (.csv)**, which is exact). Screenshots are read automatically
+  (Tesseract OCR): the table's columns are found from its grid lines, every price column is read three
+  times with different image preparations and settled by majority, and NSE's two-decimal format restores
+  dropped decimal points. The stock, spot, time and expiry come from the page header when it is in the
+  shot; otherwise pick the stock, and the spot is worked out from call and put prices (put-call parity).
+  Review the numbers (rows where a reading was unsure are flagged in **Check**), fix any, and **Save**.
+  Tested on two real Reliance screenshots: all 38 strikes and 304 prices read exactly.
+- With prices loaded for the scan's expiry, each row uses the **listed strike nearest the price whose own
+  market premium gives at least your chance of expiring worthless**, its real premium (last traded price,
+  or mid of bid/ask when not traded), a new **Bid / Ask** column, the chain's spot, and the insurance leg's
+  real price for spreads. **Numbers from** says "NSE prices · date time". A strike or premium you type
+  still overrides. Loaded prices are shared by all logins on the server and listed with a Remove option.
+- Nothing is fetched from NSE by the app (NSE's terms forbid automated collection); you take the
+  screenshot or download the CSV yourself.
+- Server: the setup script now installs `tesseract-ocr`; `pytesseract` added to requirements.
+
 ## What's new in v3.27
 
 - **⚙ Columns is now a short list with an Apply button.** Each column has a **Position** (type a new

@@ -160,7 +160,7 @@ def hedge_width(price: float, index: bool = False, pct: float = 0.05) -> float:
 
 def quote_metrics(*, spot: float, strike: float, premium: float, tau: float, hv: float, kind: str,
                   strategy: str, index: bool = False, stop: float = 2.0, decay: float = 0.5,
-                  dma200=None) -> dict:
+                  dma200=None, hedge_strike=None, hedge_premium=None) -> dict:
     """Everything that follows from one strike and premium (per share): the volatility the premium implies,
     the chance of expiring worthless, the probability of profit (beyond the breakeven), the stops, and
     for spreads the insurance leg priced at the same volatility. `hv` is the stock's historical
@@ -194,10 +194,14 @@ def quote_metrics(*, spot: float, strike: float, premium: float, tau: float, hv:
         out["spot_stop"] = round(float(d) if use_dma else K, 2)
     out["stop_reason"] = "200 DMA" if use_dma else "your strike"
     if "spread" in str(strategy).lower():
-        w = hedge_width(S, index)
-        k2 = K - w if kind == "put" else K + w
-        if k2 > 0:
-            hp = float(bs_price(S, k2, tau, sig, kind))
+        if hedge_strike is not None and pd.notna(hedge_strike) and hedge_premium is not None and pd.notna(hedge_premium):
+            k2, hp = float(hedge_strike), float(hedge_premium)      # real prices for the insurance leg
+        else:
+            w0 = hedge_width(S, index)
+            k2 = K - w0 if kind == "put" else K + w0
+            hp = float(bs_price(S, k2, tau, sig, kind)) if k2 > 0 else float("nan")
+        if k2 > 0 and hp == hp:
+            w = abs(K - k2)
             net = P - hp
             out.update(hedge_strike=k2, hedge_premium=round(hp, 2), net_credit=round(net, 2),
                        max_loss=round(w - net, 2))

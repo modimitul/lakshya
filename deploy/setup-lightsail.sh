@@ -33,7 +33,7 @@ log() { printf '\n==> %s\n' "$*"; }
 
 log "Installing system packages"
 sudo apt-get update -qq
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv python3-pip git curl unzip
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv python3-pip git curl unzip tesseract-ocr
 
 if ! swapon --show --noheadings | grep -q '^/swapfile'; then
   log "Adding 1 GB swap (needed on the 512 MB plan)"

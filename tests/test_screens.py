@@ -2277,7 +2277,7 @@ def test_v325_option_scan_editable_strike_premium_and_filters(monkeypatch):
     assert not at.exception, [e.value for e in at.exception]
     ed = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
     assert list(ed.value.columns) == [                                      # the order asked for (v3.27)
-        "Month", "Stock", "Spot", "Strategy", "Strike", "Premium", "Probability of profit", "Chance OTM",
+        "Month", "Stock", "Spot", "Strategy", "Strike", "Premium", "Bid / Ask", "Probability of profit", "Chance OTM",
         "Max loss / share", "Insurance (buy)", "Breakeven", "Exit on a close", "Buy back at", "Book profit at",
         "Trend", "Premium vs stock's moves", "What it means", "Edge", "Sell", "Numbers from"]
     v = ed.value.set_index("Stock").loc["REDCO"]
@@ -2355,3 +2355,73 @@ def test_v325_column_layouts_saved_per_login():
     assert guide(at2) == cols
     at3 = app("screens/strategy_guide.py")
     assert guide(at3) == cols
+
+
+def test_v328_scan_uses_saved_nse_prices(monkeypatch):
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    import numpy as np
+    import pandas as pd
+    import streamlit as st
+
+    import core.option_scan as osc
+    from core import chain_reader as cr
+    from core import expiry as ex
+
+    st.cache_data.clear()
+    store = _v323_setup(monkeypatch)
+
+    def fake_scan(stock, closes, row, **kw):
+        return {"stock": stock, "state": "Pullback in an uptrend", "strategy": "Bull put spread", "side": "put",
+                "edge": osc.EDGE_STRONG, "why": "test", "spot": float(closes.iloc[-1]), "hv": 25.0, "strike": 120.0,
+                "premium": 1.2, "prob_otm": 91.0, "tau": kw["horizon"] / 252, "index": False, "dma200": 125.0,
+                "wait": False, "prob_used": 0.90, "bt_trades": 120, "bt_win_rate": 82.0, "bt_expiry_win_rate": 90.0,
+                "bt_avg_win": 0.6, "bt_avg_loss": -1.4, "bt_expectancy": 0.2, "bt_expectancy_pct_prem": 18.0}
+
+    monkeypatch.setattr(osc, "scan_stock", fake_scan)
+    at = app("screens/scans.py")
+    next(b for b in at.button if b.key == "dma_fetch_now").click()
+    at.run()
+    at.number_input(key="os_ath_drop").set_value(0)
+    at.run()
+    today = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    nxt = ex.next_month_expiry(today)
+    ed = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
+    assert ed.value.set_index("Stock").at["REDCO", "Numbers from"] == "Model estimate"
+    assert ed.value.set_index("Stock").at["REDCO", "Bid / Ask"] == "—"
+
+    # real prices saved for REDCO's next-month expiry (as the upload section does)
+    strikes = np.arange(100.0, 141.0, 5.0)
+    chain = pd.DataFrame({"strike": strikes})
+    for c in cr.CHAIN_COLUMNS[1:]:
+        chain[c] = np.nan
+    chain["p_ltp"] = [0.10, 0.20, 0.35, 0.60, 1.05, 1.80, 3.00, 4.80, 7.20]
+    chain["p_bid"] = chain["p_ltp"] - 0.05
+    chain["p_ask"] = chain["p_ltp"] + 0.05
+    import screens.scans as scans_mod
+
+    n = scans_mod.save_chain(chain, "redco", nxt, 134.0, pd.Timestamp("2026-12-28 10:15"), "Screenshot", today)
+    assert n == 9
+    saved = store.load_frame("_shared", "option_chain")
+    assert set(saved["stock"]) == {"REDCO"} and len(saved) == 9
+    tau = ex.sessions_until(today, nxt) / 252
+    pick = cr.pick_strike(chain, "put", 134.0, tau, 0.90)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    v = next(e for e in at.get("data_editor") if "Premium" in e.value.columns).value.set_index("Stock").loc["REDCO"]
+    assert pick is not None and pick[0] != 120.0                           # a listed strike, not the model's
+    assert v["Strike"] == pick[0] and v["Premium"] == pick[1]
+    assert v["Numbers from"].startswith("NSE prices · 28-Dec 10:15")
+    assert v["Bid / Ask"] == f"{pick[1] - 0.05:,.2f} / {pick[1] + 0.05:,.2f}"
+    assert "134.00" in v["Spot"]
+    assert "PE ≈ ₹" in v["Insurance (buy)"]                               # insurance leg from real prices
+    # a typed premium still wins over the loaded prices
+    ed = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
+    at.session_state[ed.key] = {"edited_rows": {0: {"Premium": 9.99}}, "added_rows": [], "deleted_rows": []}
+    at.run()
+    v2 = next(e for e in at.get("data_editor") if "Premium" in e.value.columns).value.set_index("Stock").loc["REDCO"]
+    assert v2["Premium"] == 9.99 and v2["Numbers from"].startswith("You")
+    # loaded prices are listed and can be removed
+    lst = next(f.value for f in at.dataframe if "Prices as on" in f.value.columns)
+    assert lst.iloc[0]["Stock"] == "REDCO" and lst.iloc[0]["Strikes"] == 9

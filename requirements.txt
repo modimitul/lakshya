@@ -10,3 +10,4 @@ cryptography
 streamlit-aggrid
 streamlit-plotly-events
 yfinance>=1.0   # daily closes for the 200 DMA (core/dma.py)
+pytesseract>=0.3.10

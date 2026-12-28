@@ -147,6 +147,176 @@ def _ath_info(names, market: pd.DataFrame, history: pd.DataFrame) -> dict:
     return out
 
 
+CHAIN_FRAME = "option_chain"
+CHAIN_META = ["stock", "expiry", "spot", "as_of", "source", "uploaded_at"]
+
+
+def _load_chains() -> pd.DataFrame:
+    from core.chain_reader import CHAIN_COLUMNS
+
+    c = store.load_frame("_shared", CHAIN_FRAME)
+    cols = CHAIN_META + CHAIN_COLUMNS
+    if c is None or c.empty:
+        return pd.DataFrame({k: pd.Series(dtype="object") for k in cols})
+    c = c.copy()
+    for k in cols:
+        if k not in c.columns:
+            c[k] = pd.NA
+    c["stock"] = c["stock"].astype(str).str.strip().str.upper()
+    c["expiry"] = pd.to_datetime(c["expiry"], errors="coerce").dt.date
+    for k in CHAIN_COLUMNS + ["spot"]:
+        c[k] = pd.to_numeric(c[k], errors="coerce")
+    return c[cols]
+
+
+def save_chain(table: pd.DataFrame, stock: str, expiry, spot, as_of, source: str, today) -> int:
+    """Replace the saved NSE prices for one stock and expiry (expired months are dropped). Returns the
+    number of strikes saved."""
+    from core.chain_reader import CHAIN_COLUMNS
+
+    tbl = table[CHAIN_COLUMNS].copy()
+    for k in CHAIN_COLUMNS:
+        tbl[k] = pd.to_numeric(tbl[k], errors="coerce")
+    tbl = tbl[tbl["strike"] > 0].sort_values("strike").drop_duplicates("strike")
+    tbl.insert(0, "stock", str(stock).strip().upper())
+    tbl.insert(1, "expiry", pd.Timestamp(expiry))
+    tbl["spot"] = float(spot) if spot else float("nan")
+    tbl["as_of"] = as_of if pd.notna(as_of) else pd.Timestamp.now()
+    tbl["source"] = source
+    tbl["uploaded_at"] = pd.Timestamp.now()
+    chains = _load_chains()
+    keep = chains[~((chains["stock"] == tbl["stock"].iloc[0]) & (chains["expiry"] == expiry))
+                  & (pd.to_datetime(chains["expiry"], errors="coerce").dt.date >= today)].copy()
+    keep["expiry"] = pd.to_datetime(keep["expiry"])
+    out = pd.concat([keep, tbl], ignore_index=True) if not keep.empty else tbl
+    store.save_frame("_shared", CHAIN_FRAME, out.reset_index(drop=True))
+    return len(tbl)
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def _read_chain_file(data: bytes, name: str) -> dict:
+    from core import chain_reader as cr
+
+    return cr.read_file(data, name)
+
+
+def _chain_section(names: list, exps: list, expiry, today, stock_list, market: pd.DataFrame) -> None:
+    """Upload NSE option-chain screenshots or the page's CSV, check the numbers read, save them for the
+    scan to use (shared by everyone on this server)."""
+    import datetime as _dt
+
+    from core import chain_reader as cr
+    from core import expiry as _exp
+
+    chains = _load_chains()
+    with st.expander("📷 Use real NSE option prices — upload option-chain screenshots or CSV"):
+        st.caption(
+            "On nseindia.com open **Option Chain**, pick the stock and the **same expiry as the scan**, then either "
+            "click **Download (.csv)** and upload that file (exact), or take screenshots and upload them (read "
+            "automatically — check the numbers before saving). In every screenshot keep the purple column-name row "
+            "(OI · … · STRIKE · …) and the whole width of the table; include the line \"Underlying Symbol : … As on "
+            "…\" in at least one so the stock, price and time are picked up. Several screenshots of one stock (to "
+            "cover more strikes) can be uploaded together. Nothing is fetched from NSE by the app.")
+        ver = state.version("chain_upload_ver")
+        files = st.file_uploader("Screenshots (PNG/JPG) or Download (.csv) — one stock at a time",
+                                 type=["png", "jpg", "jpeg", "csv"], accept_multiple_files=True,
+                                 key=f"chain_files_{ver}")
+        if files:
+            results, errors = [], []
+            with st.spinner("Reading the option chain… (about 7 seconds per screenshot)"):
+                for f in files:
+                    try:
+                        results.append(_read_chain_file(f.getvalue(), f.name))
+                    except cr.ChainReadError as exc:
+                        errors.append(f"**{f.name}** — {exc}")
+            for e in errors:
+                st.warning(e)
+            if results:
+                tick = {}
+                if stock_list is not None and not stock_list.empty and "ticker" in stock_list.columns:
+                    for _, srow in stock_list.iterrows():
+                        t = str(srow.get("ticker") or "").strip().upper().replace(".NS", "").lstrip("^")
+                        if t and t != "NAN":
+                            tick[t] = str(srow["stock"]).strip().upper()
+                sym = next((r_["symbol"] for r_ in results if r_.get("symbol")), "")
+                guess = sym if sym in names else tick.get(sym, "")
+                options = sorted(set(names) | ({guess} if guess else set()))
+                c1, c2, c3 = st.columns([1, 2, 1])
+                stock = c1.selectbox("Stock", options, index=options.index(guess) if guess in options else None,
+                                     key=f"chain_stock_{ver}", placeholder="Pick the stock",
+                                     help=f"Read from the screenshot: {sym}" if sym else "Not in the screenshot — pick it.")
+                det_exp = next((r_["expiry"] for r_ in results if r_.get("expiry")), None)
+                exp_opts = sorted(set(exps) | ({det_exp} if det_exp and det_exp >= today else set()))
+                exp_iso = c2.selectbox("Expiry", [e.isoformat() for e in exp_opts],
+                                       index=exp_opts.index(det_exp if det_exp in exp_opts else expiry),
+                                       format_func=lambda v: _exp.label(_dt.date.fromisoformat(v), today),
+                                       key=f"chain_exp_{ver}")
+                det_spot = next((r_["spot"] for r_ in results if pd.notna(r_.get("spot"))), float("nan"))
+                as_of = next((r_["as_of"] for r_ in results if pd.notna(r_.get("as_of"))), pd.NaT)
+                merged = cr.merge([r_["table"] for r_ in results])
+                how = "read from the screenshot's header"
+                if pd.isna(det_spot):
+                    sess = _exp.sessions_until(today, _dt.date.fromisoformat(exp_iso))
+                    det_spot = cr.implied_spot(merged, max(sess, 1) / 252)
+                    how = "worked out from the call and put prices near the money (put-call parity)"
+                if pd.isna(det_spot) and stock and stock in set(market["stock"]):
+                    det_spot = pd.to_numeric(market.set_index("stock").at[stock, "last_close"], errors="coerce")
+                    how = "the last close"
+                spot = c3.number_input("Spot (underlying price)", min_value=0.0, format="%.2f",
+                                       value=float(det_spot) if pd.notna(det_spot) else 0.0,
+                                       key=f"chain_spot_{ver}_{stock}", help=f"Starts as {how}. Correct it if needed.")
+                merged["Check"] = cr.checks(merged)
+                n_bad = int((merged["Check"] != "").sum())
+                st.caption(f"Read **{len(merged)} strikes** from {len(results)} file(s)"
+                           + (f" · prices as on **{as_of:%d-%b-%Y %H:%M}**" if pd.notna(as_of) else "")
+                           + (f" · **{n_bad} row(s) flagged** in **Check** — compare those with the screenshot "
+                              "(\"read as … or …\" means the reading was unsure; the other notes are usually just "
+                              "thin trading far from the price)" if n_bad else " · every number read consistently")
+                           + ". Fix any wrong number in the table before saving.")
+                view = merged.drop(columns="doubt").rename(columns=cr.LABELS)
+                edited = st.data_editor(view, key=f"chain_grid_{ver}", hide_index=True, width="stretch",
+                                        height=(min(len(view), 15) + 1) * 35 + 3, disabled=["Check"],
+                                        column_config={
+                                            "Check": st.column_config.TextColumn("Check", width="large"),
+                                            **{lab: st.column_config.NumberColumn(lab, format="%.2f", min_value=0.0)
+                                               for k, lab in cr.LABELS.items()}})
+                if st.toggle("Show my screenshots to compare", key=f"chain_show_{ver}"):
+                    for f in files:
+                        if not f.name.lower().endswith(".csv"):
+                            st.image(f.getvalue(), caption=f.name)
+                if st.button("Save these prices", type="primary", key=f"chain_save_{ver}", disabled=not stock):
+                    back = {v: k for k, v in cr.LABELS.items()}
+                    exp_d = _dt.date.fromisoformat(exp_iso)
+                    n = save_chain(edited.rename(columns=back), stock, exp_d, spot, as_of,
+                                   " + ".join(dict.fromkeys(r_["source"] for r_ in results)), today)
+                    st.session_state["investbook_flash"] = (f"Saved real prices for **{stock}** "
+                                                            f"{exp_d:%d-%b-%Y}: {n} strikes.")
+                    state.bump("chain_upload_ver")
+                    st.rerun()
+        if not chains.empty:
+            summ = (chains.groupby(["stock", "expiry"], as_index=False)
+                    .agg(strikes=("strike", "count"), spot=("spot", "first"), as_of=("as_of", "max"),
+                         source=("source", "first")))
+            summ = summ.sort_values(["expiry", "stock"])
+            st.markdown("**Real prices loaded**")
+            plain_table(pd.DataFrame({
+                "Stock": summ["stock"], "Expiry": summ["expiry"].map(lambda d: f"{d:%d-%b-%Y}"),
+                "Strikes": summ["strikes"], "Spot": summ["spot"].map(lambda v: inr(v, 2) if pd.notna(v) else ""),
+                "Prices as on": pd.to_datetime(summ["as_of"], errors="coerce").map(
+                    lambda t: f"{t:%d-%b %H:%M}" if pd.notna(t) else ""),
+                "From": summ["source"]}), key="tbl_option_chains")
+            labels = [f"{a} · {b:%d-%b-%Y}" for a, b in zip(summ["stock"], summ["expiry"])]
+            drop = st.multiselect("Remove", labels, key="chain_remove_pick", placeholder="Pick loaded prices to remove")
+            if drop and st.button("Remove selected", key="chain_remove"):
+                gone = {tuple(x.split(" · ")) for x in drop}
+                mask = chains.apply(lambda rr: (rr["stock"], f"{rr['expiry']:%d-%b-%Y}") in gone, axis=1)
+                rest = chains[~mask].copy()
+                rest["expiry"] = pd.to_datetime(rest["expiry"])
+                store.save_frame("_shared", CHAIN_FRAME, rest.reset_index(drop=True) if not rest.empty else None)
+                st.session_state.pop("chain_remove_pick", None)
+                st.rerun()
+
+
 def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
     """Probability-based option-selling scan, backtested on each F&O stock's own history. Strike and
     premium are editable; chance OTM, probability of profit and the stops follow the numbers typed."""
@@ -154,16 +324,18 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
 
     from core import dma as _dma
     from core import expiry as _exp
-    from core.option_scan import EDGE_HELP, STRATEGY_MEANING, bs_price, quote_metrics, strategy_short
+    from core import chain_reader as cr
+    from core.option_scan import EDGE_HELP, STRATEGY_MEANING, bs_price, hedge_width, quote_metrics, strategy_short
 
     st.markdown("#### Option-selling scan — probability strikes, backtested on each stock")
     st.caption("For each F&O stock: the side comes from the trend (puts above a non-falling 200 DMA, calls below a "
                "falling one), the strike from a target chance of expiring worthless using the stock's 60-day "
                "volatility, and the rule is replayed on the stock's own 2-year history with your profit target and "
                "stop. **No rule wins 90–95% reliably once a stop is used** — the stop is hit on ordinary moves — so "
-               "a trade is shown only when the rule made money on that stock, not just won often. **Strike** and "
-               "**Premium** start as model estimates: type the real ones from your broker's option chain and "
-               "everything else in the row is worked out again from your numbers. Not advice.")
+               "a trade is shown only when the rule made money on that stock, not just won often. **Load real NSE "
+               "prices** (option-chain screenshots or CSV, below) and the strike, premium and everything after them "
+               "come from the market; without them they are model estimates that will not match the market. You can "
+               "also type a strike or premium. Not advice.")
     history = store.load_frame("_shared", "price_history")
     if history is None or history.empty:
         st.info("No price history yet — press **Fetch now** once (it is then kept up to date every evening).")
@@ -249,6 +421,9 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
         v = pd.to_numeric(v, errors="coerce")
         return f"{v:.{d}f}%" if pd.notna(v) else ""
 
+    _chain_section(sorted(set(names)), exps, expiry, today, stock_list, _dma.normalise_market(market))
+    chains = _load_chains()
+    chains = chains[chains["expiry"] == expiry]
     _apply_quote_edits(today)
     quotes = _load_quotes()
     trade = res[~res["strategy"].isin(["Skip"])].copy()
@@ -261,21 +436,59 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
             side = r["side"]
             hit = quotes[(quotes["stock"] == r["stock"]) & (quotes["side"] == side) & (quotes["expiry"] == expiry)]
             q = hit.iloc[-1] if not hit.empty else None
-            strike = float(q["strike"]) if q is not None and pd.notna(q["strike"]) else float(r["strike"])
             hv = float(r["hv"]) / 100.0
             tau = float(r["tau"])
-            if q is not None and pd.notna(q["premium"]):
-                prem, src = float(q["premium"]), "you"
+            ch = chains[chains["stock"] == r["stock"]]
+            ctab = ch[cr.CHAIN_COLUMNS] if not ch.empty else None
+            spot = float(r["spot"])
+            if ctab is not None and ch["spot"].notna().any():
+                spot = float(ch["spot"].dropna().iloc[0])
+            as_of = pd.to_datetime(ch["as_of"], errors="coerce").max() if ctab is not None else pd.NaT
+            # strike: yours > the listed strike that meets the target on real prices > the model's
+            auto_strike, strike_src = float(r["strike"]), "model"
+            if ctab is not None:
+                pk = cr.pick_strike(ctab, side, spot, tau, float(r.get("prob_used", prob)))
+                if pk:
+                    auto_strike, strike_src = float(pk[0]), "chain"
+            if q is not None and pd.notna(q["strike"]):
+                strike, strike_src = float(q["strike"]), "you"
             else:
-                prem = round(float(bs_price(float(r["spot"]), strike, tau, hv * (1 + ivp), side)), 2)
-                src = "you-strike" if q is not None else "model"
-            mx = quote_metrics(spot=float(r["spot"]), strike=strike, premium=prem, tau=tau, hv=hv, kind=side,
+                strike = auto_strike
+            # premium: yours > NSE chain at that strike > model
+            bid = ask = float("nan")
+            if ctab is not None:
+                cp, bid, ask = cr.premium_at(ctab, strike, side)
+            else:
+                cp = float("nan")
+            if q is not None and pd.notna(q["premium"]):
+                prem, prem_src = float(q["premium"]), "you"
+            elif cp == cp and cp > 0:
+                prem, prem_src = float(cp), "chain"
+            else:
+                prem, prem_src = round(float(bs_price(spot, strike, tau, hv * (1 + ivp), side)), 2), "model"
+            h_k = h_p = None
+            if ctab is not None and "spread" in str(r["strategy"]).lower():
+                w0 = hedge_width(spot, bool(r.get("index", False)))
+                h_k = cr.nearest_listed(ctab, strike - w0 if side == "put" else strike + w0, side, strike)
+                h_p = cr.premium_at(ctab, h_k, side)[0] if h_k == h_k else None
+                if h_p is not None and not (h_p == h_p and h_p > 0):
+                    h_k = h_p = None
+            mx = quote_metrics(spot=spot, strike=strike, premium=prem, tau=tau, hv=hv, kind=side,
                                strategy=r["strategy"], index=bool(r.get("index", False)), stop=stop, decay=decay,
-                               dma200=r.get("dma200"))
+                               dma200=r.get("dma200"), hedge_strike=h_k, hedge_premium=h_p)
             when = pd.to_datetime(q["updated_at"], errors="coerce") if q is not None else pd.NaT
-            src_txt = ("Model estimate" if src == "model" else
-                       ("You" if src == "you" else "Your strike, model premium")
-                       + (f" · {when:%d-%b}" if pd.notna(when) else ""))
+            if prem_src == "you":
+                src_txt = "You" + (f" · {when:%d-%b}" if pd.notna(when) else "")
+            elif prem_src == "chain":
+                src_txt = ("NSE prices" + (f" · {as_of:%d-%b %H:%M}" if pd.notna(as_of) else "")
+                           + (" · your strike" if strike_src == "you" else ""))
+            elif strike_src == "you":
+                src_txt = "Your strike, model premium" + (f" · {when:%d-%b}" if pd.notna(when) else "")
+            elif ctab is not None:
+                src_txt = "Model — strike not in the NSE prices loaded"
+            else:
+                src_txt = "Model estimate"
+            ba_txt = (f"{bid:,.2f} / {ask:,.2f}" if bid == bid and ask == ask else "—")
             opt = "PE" if side == "put" else "CE"
             if pd.notna(mx["hedge_strike"]):
                 hedge = f"{mx['hedge_strike']:,.0f} {opt} ≈ ₹{mx['hedge_premium']:,.2f}"
@@ -289,8 +502,8 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
             exit_txt = ((("below" if side == "put" else "above") + f" ₹{mx['spot_stop']:,.0f} "
                          f"({mx['stop_reason']})") if pd.notna(mx["spot_stop"]) else "")
             rows.append({          # default order (the ⚙ Columns button can change it per login)
-                "Month": month_txt, "Stock": r["stock"], "Spot": _m(r["spot"]), "Strategy": r["strategy"],
-                "Strike": strike, "Premium": prem,
+                "Month": month_txt, "Stock": r["stock"], "Spot": _m(spot), "Strategy": r["strategy"],
+                "Strike": strike, "Premium": prem, "Bid / Ask": ba_txt,
                 "Probability of profit": _p(mx["pop"]), "Chance OTM": _p(mx["chance_otm"]),
                 "Max loss / share": maxloss, "Insurance (buy)": hedge, "Breakeven": _m(mx["breakeven"]),
                 "Exit on a close": exit_txt,
@@ -301,20 +514,25 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                 "Sell": "Put" if side == "put" else "Call", "Numbers from": src_txt,
             })
             meta_rows.append({"stock": r["stock"], "side": side, "expiry": expiry.isoformat(), "strike": strike,
-                              "premium": prem, "src": "you" if src == "you" else "model",
-                              "model_strike": float(r["strike"])})
+                              "premium": prem, "src": "you" if prem_src == "you" else "model",
+                              "model_strike": auto_strike})
         view = pd.DataFrame(rows)
         st.session_state["os_quote_rows"] = meta_rows
         cfg = {
             "Strike": st.column_config.NumberColumn(
                 "Strike ✏️", format="localized", min_value=0.0,
-                help="Type the listed strike you will sell (from your broker's option chain). Starts at the model's "
-                     "strike for the chosen chance of expiring worthless, rounded to a typical NSE strike gap."),
+                help="With NSE prices loaded: the listed strike nearest the price whose own premium gives at least "
+                     "the chosen chance of expiring worthless. Without: the model's strike, rounded to a typical NSE "
+                     "strike gap. Type a strike to override."),
             "Month": st.column_config.TextColumn("Month", help="Contract month and its expiry day."),
             "Premium": st.column_config.NumberColumn(
                 "Premium ✏️", format="localized", min_value=0.0,
-                help="Type the real premium (per share) from your broker. Until then it is a model estimate. "
-                     "Clear both Strike and Premium to go back to the model."),
+                help="Per share. From the NSE prices you loaded (last traded price, or the middle of bid and ask when "
+                     "it has not traded); a model estimate when none are loaded. Type a number to override. Clear "
+                     "both Strike and Premium to go back to the automatic numbers."),
+            "Bid / Ask": st.column_config.TextColumn(
+                help="Best buy and sell quotes for this strike in the NSE prices you loaded. A seller usually gets "
+                     "close to the bid."),
             "Numbers from": st.column_config.TextColumn(help="Model estimate, or the numbers you typed (and when)."),
             "Edge": st.column_config.TextColumn(help=EDGE_HELP),
             "Probability of profit": st.column_config.TextColumn(

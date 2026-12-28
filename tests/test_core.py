@@ -1568,3 +1568,117 @@ def test_v325_column_layout_order():
     scan = ["Month", "Stock", "Max loss / share", "Breakeven", "Exit on a close", "Insurance (buy)"]
     assert apply_moves(scan, {"Insurance (buy)": 4}) == ["Month", "Stock", "Max loss / share", "Insurance (buy)",
                                                          "Breakeven", "Exit on a close"]
+
+
+# ---------------------------------------------------------------- v3.28 --
+def test_v328_reads_nse_option_chain_screenshots():
+    import datetime as dt
+    from pathlib import Path
+
+    import pytest
+
+    from core import chain_reader as cr
+    from core import expiry as ex
+
+    if not cr.tesseract_available():
+        pytest.skip("Tesseract not installed")
+    fx = Path(__file__).parent / "fixtures"
+    top = cr.read_file((fx / "nse_chain_reliance_top.png").read_bytes(), "top.png")
+    assert top["symbol"] == "RELIANCE" and top["spot"] == 1232.70
+    assert top["expiry"] == dt.date(2027, 1, 25) and top["as_of"] == pd.Timestamp("2026-12-28 10:15:21")
+    low = cr.read_file((fx / "nse_chain_reliance_scrolled.png").read_bytes(), "low.png")
+    assert low["symbol"] == "" and low["expiry"] is None            # header scrolled out of this one
+    m = cr.merge([top["table"], low["table"]])
+    assert list(m["strike"]) == [960, 1000, 1040, 1060, 1080, 1100, 1110, 1120, 1130, 1140, 1150, 1160, 1190] + \
+        list(range(1220, 1470, 10))                                  # the half-cut 1,170 row is dropped
+    assert (m["doubt"] == "").all()
+    t = m.set_index("strike")
+    nan = float("nan")
+    expect = {   # strike: call IV, LTP, bid, ask | put bid, ask, LTP, IV — as on the screenshots
+        1000: (53.11, nan, 229.85, 245.10, 0.65, 0.75, 0.75, 36.97),
+        1040: (nan, nan, 176.35, 213.85, 0.05, 1.25, nan, 30.24),
+        1100: (nan, 139.00, 136.90, 140.00, 2.00, 2.05, 2.05, 27.08),
+        1150: (14.92, 91.75, 90.30, 94.00, 4.95, 5.05, 5.00, 24.12),
+        1190: (23.57, nan, 58.65, 60.05, 11.55, 11.70, 11.65, 23.38),
+        1270: (20.62, 16.30, 16.25, 16.40, 47.75, 48.20, 48.10, 23.31),
+        1290: (21.08, 11.20, 11.10, 11.20, 62.25, 62.85, 65.95, 24.98),
+        1340: (23.03, 4.50, 4.45, 4.55, 104.35, 107.15, 105.85, 29.45),
+        1390: (25.91, 2.25, 2.20, 2.30, 148.90, 158.55, nan, nan),
+        1440: (28.96, 1.30, 1.25, 1.35, 199.50, 202.95, 201.80, 39.98),
+        1460: (30.23, 1.05, 1.05, 1.10, 208.35, 244.80, nan, nan),
+    }
+    cols = ["c_iv", "c_ltp", "c_bid", "c_ask", "p_bid", "p_ask", "p_ltp", "p_iv"]
+    for k, vals in expect.items():
+        for c, v in zip(cols, vals):
+            got = t.at[k, c]
+            assert (v != v and got != got) or abs(got - v) < 1e-9, (k, c, got, v)
+    assert cr.checks(m)[m.index[m["strike"] == 1270][0]] == ""
+    # strikes the scan picks from these real prices (20 sessions to the 25-Jan expiry)
+    tau = ex.sessions_until(dt.date(2026, 12, 28), dt.date(2027, 1, 25)) / 252
+    assert cr.pick_strike(m, "call", 1232.70, tau, 0.90)[:2] == (1350.0, 3.85)
+    assert cr.pick_strike(m, "put", 1232.70, tau, 0.90)[:2] == (1130.0, 3.30)
+    assert cr.pick_strike(m, "call", 1232.70, tau, 0.95)[:2] == (1400.0, 2.05)
+    assert cr.premium_at(m, 1340, "call") == (4.50, 4.45, 4.55)
+    assert cr.nearest_listed(m, 1400, "call", 1350) == 1400.0
+    low_only = cr.merge([low["table"]])                                  # no header: spot from put-call parity
+    assert abs(cr.implied_spot(low_only, tau) - 1232.70) < 5
+
+
+def test_v328_reads_nse_option_chain_csv_and_checks():
+    import datetime as dt
+
+    import pytest
+
+    from core import chain_reader as cr
+
+    csv_text = (
+        "CALLS,,,,,,,,,,,,PUTS\n"
+        ",OI,CHNG IN OI,VOLUME,IV,LTP,CHNG,BID QTY,BID,ASK,ASK QTY,STRIKE,BID QTY,BID,ASK,ASK QTY,CHNG,LTP,IV,"
+        "VOLUME,CHNG IN OI,OI,\n"
+        ',-,-,-,-,-,-,-,-,-,-,960.00,-,-,-,-,-,-,-,-,-,-,\n'
+        ',"4,712",98,444,23.51,3.85,-0.35,"13,500",3.80,3.90,"7,500","1,350.00",500,113.30,116.75,"1,000",'
+        '2.10,119.00,30.08,29,21,518,\n'
+        ',"15,720",306,793,26.76,2.05,-0.25,"9,000",2.00,2.05,"14,500","1,400.00",500,161.15,163.65,500,'
+        '1.45,166.00,34.08,58,55,"2,331",\n')
+    r = cr.read_file(csv_text.encode(), "option-chain-ED-RELIANCE-25-Jan-2027.csv")
+    assert r["symbol"] == "RELIANCE" and r["expiry"] == dt.date(2027, 1, 25) and r["source"] == "CSV"
+    t = r["table"].set_index("strike")
+    assert list(t.index) == [960.0, 1350.0, 1400.0]
+    assert t.at[1350.0, "c_ltp"] == 3.85 and t.at[1350.0, "p_bid"] == 113.30 and t.at[1400.0, "p_iv"] == 34.08
+    assert t.loc[960.0].drop("strike", errors="ignore").isna().all()
+    with pytest.raises(cr.ChainReadError):
+        cr.read_file(b"a,b\n1,2\n", "x.csv")
+    with pytest.raises(cr.ChainReadError):
+        cr.read_file(b"not an image", "x.png") if cr.tesseract_available() else cr._gray(b"not an image")
+    bad = pd.DataFrame({"strike": [100.0, 110.0], "c_ltp": [5.0, 6.0], "c_iv": [20.0, 300.0], "c_bid": [4.9, 6.1],
+                        "c_ask": [5.1, 6.0], "p_ltp": [1.0, 2.0], "p_iv": [22.0, 23.0], "p_bid": [0.9, 1.9],
+                        "p_ask": [1.1, 2.1], "doubt": ["", "Put LTP read as 2 or 3"]})
+    notes = cr.checks(bad)
+    assert notes[0] == "" and "read as" in notes[1] and "bid above ask" in notes[1] and "IV 300" in notes[1]
+    assert "higher than at a lower strike" in notes[1]
+    merged = cr.merge([bad.iloc[[0]], bad.iloc[[1]].assign(c_ltp=float("nan")), bad.iloc[[1]]])
+    assert len(merged) == 2 and merged.set_index("strike").at[110.0, "c_ltp"] == 6.0   # blank filled from the other
+
+
+def test_v328_real_prices_drive_strike_premium_and_insurance():
+    import numpy as np
+
+    from core import chain_reader as cr
+    from core.option_scan import quote_metrics
+
+    strikes = np.arange(900, 1101, 20, dtype=float)
+    chain = pd.DataFrame({"strike": strikes})
+    for c in cr.CHAIN_COLUMNS[1:]:
+        chain[c] = np.nan
+    chain["p_ltp"] = [0.5, 0.8, 1.2, 1.9, 3.0, 4.6, 7.0, 10.5, 15.5, 22.0, 30.0]      # 900 … 1100
+    chain.loc[chain["strike"] == 960, "p_ltp"] = np.nan                                # not traded: mid used
+    chain.loc[chain["strike"] == 960, ["p_bid", "p_ask"]] = [1.7, 2.1]
+    assert cr.premium_at(chain, 960, "put") == (1.9, 1.7, 2.1)
+    pk = cr.pick_strike(chain, "put", 1050.0, 20 / 252, 0.90)
+    assert pk is not None and pk[0] < 1050 and pk[2] >= 0.90
+    nearer = cr.pick_strike(chain, "put", 1050.0, 20 / 252, 0.80)
+    assert nearer[0] >= pk[0]                                          # a lower target allows a nearer strike
+    assert cr.pick_strike(chain, "put", 1050.0, 20 / 252, 0.999) is None
+    m = quote_metrics(spot=1050.0, strike=980.0, premium=3.0, tau=20 / 252, hv=0.22, kind="put",
+                      strategy="Bull put spread", hedge_strike=920.0, hedge_premium=0.8)
+    assert m["hedge_strike"] == 920.0 and m["net_credit"] == 2.2 and m["max_loss"] == 57.8   # 60 gap − 2.20
