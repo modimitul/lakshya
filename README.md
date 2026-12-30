@@ -178,6 +178,32 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.29
+
+- **Candle streaks: every stock with 7 or more in a row, counted two ways.** The old tables showed only
+  7–9 candles closing below/above their own open, so a 10+ run was just a footnote and a gap-down day
+  that closed above its open broke the run. Now both counts are shown — **Candle colour** (close vs its
+  own open) and **Closes vs previous** (close vs the day before, as most apps colour a day) — and a stock
+  is listed when either reaches the minimum (7 by default, adjustable, no upper limit). Counted straight
+  from the stored daily prices. **Stocks to scan**: all stocks tracked (default), all your holdings, or
+  Large caps in your portfolio; the previous-day low/high table follows the same choice.
+- **Valuation vs history and industry (Screener.in).** Upload your Screener.in screen export (Export →
+  CSV, with *Industry PE* and *Historical PE 5Years* — or 3/7/10 years — added under Edit columns). Two
+  tables: stocks **below** and **at or above** their historical P/E, each with industry P/E, % gaps, the
+  200 DMA trend, a suggested strategy and strikes. Strategy = valuation + trend: puts where cheap and the
+  trend is not against you; a call spread where expensive and the trend has turned; covered calls where
+  expensive, rising and held; mixed valuations follow the trend (or a far iron condor when there is none).
+  The app never fetches from screener.in (no API; personal-use terms) — the file stays on your server.
+- **Two expiry months everywhere.** The option-selling scan shows a row per stock for each month picked
+  under **Expiry months** — next month and the month after by default (in December: January and
+  February); the later month pays more premium for the same distance. The valuation and 200 DMA put
+  tables get a strikes column per month.
+- **Strikes next to every strategy.** A **Strikes** column lists every leg with its strike and premium —
+  e.g. *Sell 1,350 CE ₹3.85 + Buy 1,410 CE ₹1.75 (net ₹2.10)*; iron condors show all four legs. Real NSE
+  prices are used where loaded for that stock and month, otherwise model estimates (marked "model").
+- Column layouts: a column added to a table after you saved its layout now appears next to the column it
+  follows (e.g. Strikes right after Strategy), not at the far end.
+
 ## What's new in v3.28
 
 - **Real NSE option prices in the option-selling scan, from your screenshots or CSV.** The model's

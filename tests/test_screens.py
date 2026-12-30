@@ -2151,14 +2151,28 @@ def test_v323_scans_page_candles_breaks_and_fno(monkeypatch):
     at.run()
     assert not at.exception, [e.value for e in at.exception]
     vals = [f.value for f in at.dataframe]
-    red = next(v for v in vals if "Candles in a row" in v.columns and "REDCO" in set(v["Stock"]))
-    assert list(red["Stock"]) == ["REDCO"] and red["Candles in a row"].iloc[0] == "8"      # MIDCO (mid cap) left out
-    green = next(v for v in vals if "Candles in a row" in v.columns and "GREENCO" in set(v["Stock"]))
-    assert green["Candles in a row"].iloc[0] == "7"
+    red = next(v for v in vals if "Candle colour in a row" in v.columns and "REDCO" in set(v["Stock"]))
+    assert set(red["Stock"]) == {"REDCO", "MIDCO"}                         # every tracked stock by default
+    assert red.set_index("Stock").at["REDCO", "Candle colour in a row"] == "8"
+    assert red.set_index("Stock").at["REDCO", "Closes vs previous in a row"] == "8"
+    green = next(v for v in vals if "Candle colour in a row" in v.columns and "GREENCO" in set(v["Stock"]))
+    assert green["Candle colour in a row"].iloc[0] == "7"
     brk = next(v for v in vals if "Breaking" in v.columns)
     b = brk.set_index("Stock")
     assert "Daily low" in b.at["REDCO", "Breaking"] and b.at["REDCO", "Days in a row"] == "8"
-    assert "Daily high" in b.at["GREENCO", "Breaking"] and "MIDCO" not in b.index
+    assert "Daily high" in b.at["GREENCO", "Breaking"]
+    # narrowed to Large caps held: MIDCO (mid cap) drops out
+    at.radio(key="candle_scope").set_value("Large caps in your portfolio").run()
+    vals = [f.value for f in at.dataframe]
+    red = next(v for v in vals if "Candle colour in a row" in v.columns and "REDCO" in set(v["Stock"]))
+    assert list(red["Stock"]) == ["REDCO"]
+    assert "MIDCO" not in set(next(v for v in vals if "Breaking" in v.columns)["Stock"])
+    # no upper limit: GREENCO's closes have risen for ~246 sessions, so it stays listed at a minimum of 8 even
+    # though only 7 candles in a row are green by colour
+    at.number_input(key="candle_min").set_value(8).run()
+    g = next(f.value for f in at.dataframe if "Candle colour in a row" in f.value.columns
+             and "GREENCO" in set(f.value["Stock"])).set_index("Stock")
+    assert g.at["GREENCO", "Candle colour in a row"] == "7" and int(g.at["GREENCO", "Closes vs previous in a row"]) > 200
     # put-ready only for F&O stocks
     st_ed = next(e for e in at.get("data_editor") if "put_ready" in e.value.columns)
     pr = st_ed.value.set_index("stock")["put_ready"]
@@ -2240,6 +2254,14 @@ def test_v324_scans_option_selling_section(monkeypatch):
     assert not at.exception
 
 
+def _scan_row(ed, stock, month):
+    """The option-scan row for one stock and expiry month (each stock has a row per month shown)."""
+    v = ed.value
+    hit = v[(v["Stock"] == stock) & v["Month"].str.startswith(f"{month:%b-%Y}")]
+    assert not hit.empty, (stock, month, list(v["Month"]))
+    return hit.iloc[0]
+
+
 def test_v325_option_scan_editable_strike_premium_and_filters(monkeypatch):
     import datetime as dt
     from zoneinfo import ZoneInfo
@@ -2265,7 +2287,9 @@ def test_v325_option_scan_editable_strike_premium_and_filters(monkeypatch):
     at.run()
     assert not at.exception, [e.value for e in at.exception]
     today = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
-    assert at.selectbox(key="os_expiry").value == ex.next_month_expiry(today).isoformat()   # next month by default
+    nxt = ex.next_month_expiry(today)
+    after = ex.monthly_expiry(nxt.year + (nxt.month == 12), nxt.month % 12 + 1)
+    assert at.multiselect(key="os_expiries").value == [nxt.isoformat(), after.isoformat()]   # next two months
     # REDCO trades ~11% below its high, so the default 20% lifetime-high filter leaves it out
     sk = next(f.value for f in at.dataframe if "Why" in f.value.columns and "REDCO" in set(f.value["Stock"]))
     r = sk.set_index("Stock").loc["REDCO"]
@@ -2277,11 +2301,14 @@ def test_v325_option_scan_editable_strike_premium_and_filters(monkeypatch):
     assert not at.exception, [e.value for e in at.exception]
     ed = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
     assert list(ed.value.columns) == [                                      # the order asked for (v3.27)
-        "Month", "Stock", "Spot", "Strategy", "Strike", "Premium", "Bid / Ask", "Probability of profit", "Chance OTM",
+        "Month", "Stock", "Spot", "Strategy", "Strikes", "Strike", "Premium", "Bid / Ask", "Probability of profit",
+        "Chance OTM",
         "Max loss / share", "Insurance (buy)", "Breakeven", "Exit on a close", "Buy back at", "Book profit at",
         "Trend", "Premium vs stock's moves", "What it means", "Edge", "Sell", "Numbers from"]
-    v = ed.value.set_index("Stock").loc["REDCO"]
-    nxt = ex.next_month_expiry(today)
+    assert list(ed.value["Month"].str[:8]) == [f"{nxt:%b-%Y}", f"{after:%b-%Y}"]    # a row per month
+    v = _scan_row(ed, "REDCO", nxt)
+    assert v["Strikes"].startswith("Sell 120 PE ₹") and "+ Buy " in v["Strikes"] and "(net ₹" in v["Strikes"]
+    assert _scan_row(ed, "REDCO", after)["Premium"] > v["Premium"]          # the later month pays more
     assert v["Strike"] == 120.0 and v["Numbers from"] == "Model estimate" and v["Month"].startswith(f"{nxt:%b-%Y}")
     assert v["Edge"] == osc.EDGE_STRONG and v["Probability of profit"].endswith("%")
     assert "insurance" in v["What it means"] and "loss capped" in v["What it means"]
@@ -2298,24 +2325,25 @@ def test_v325_option_scan_editable_strike_premium_and_filters(monkeypatch):
     assert q is not None and len(q) == 1 and q["premium"].iloc[0] == 2.5 and q["strike"].iloc[0] == 120.0
     ed2 = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
     assert ed2.key != ed.key
-    v2 = ed2.value.set_index("Stock").loc["REDCO"]
+    v2 = _scan_row(ed2, "REDCO", nxt)
+    assert v2["Strikes"].startswith("Sell 120 PE ₹2.50 + Buy ")
     assert v2["Premium"] == 2.5 and v2["Numbers from"].startswith("You") and v2["Chance OTM"] != model_otm
     det = next(f.value for f in at.dataframe if "Exit if option reaches" in f.value.columns)
-    assert det.set_index("Stock").at["REDCO", "Exit if option reaches"] == "₹5.00 (2× premium)"
-    assert det.set_index("Stock").at["REDCO", "Past trades"] == "120"
+    assert det.iloc[0]["Month"].startswith(f"{nxt:%b-%Y}") and det.iloc[0]["Stock"] == "REDCO"
+    assert det.iloc[0]["Exit if option reaches"] == "₹5.00 (2× premium)" and det.iloc[0]["Past trades"] == "120"
 
     # change only the strike: the premium goes back to the model's estimate for the new strike
     at.session_state[ed2.key] = {"edited_rows": {0: {"Strike": 110.0}}, "added_rows": [], "deleted_rows": []}
     at.run()
     ed3 = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
-    v3 = ed3.value.set_index("Stock").loc["REDCO"]
+    v3 = _scan_row(ed3, "REDCO", nxt)
     assert v3["Strike"] == 110.0 and v3["Numbers from"].startswith("Your strike, model premium")
     assert float(v3["Premium"]) < model_prem                               # further out of the money: cheaper
 
     next(b for b in at.button if b.key == "os_quotes_reset").click()
     at.run()
     ed4 = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
-    assert ed4.value.set_index("Stock").at["REDCO", "Numbers from"] == "Model estimate"
+    assert _scan_row(ed4, "REDCO", nxt)["Numbers from"] == "Model estimate"
     q = store.load_frame("owner", "option_quotes")
     assert q is None or q.empty
 
@@ -2388,8 +2416,8 @@ def test_v328_scan_uses_saved_nse_prices(monkeypatch):
     today = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
     nxt = ex.next_month_expiry(today)
     ed = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
-    assert ed.value.set_index("Stock").at["REDCO", "Numbers from"] == "Model estimate"
-    assert ed.value.set_index("Stock").at["REDCO", "Bid / Ask"] == "—"
+    assert _scan_row(ed, "REDCO", nxt)["Numbers from"] == "Model estimate"
+    assert _scan_row(ed, "REDCO", nxt)["Bid / Ask"] == "—"
 
     # real prices saved for REDCO's next-month expiry (as the upload section does)
     strikes = np.arange(100.0, 141.0, 5.0)
@@ -2409,7 +2437,10 @@ def test_v328_scan_uses_saved_nse_prices(monkeypatch):
     pick = cr.pick_strike(chain, "put", 134.0, tau, 0.90)
     at.run()
     assert not at.exception, [e.value for e in at.exception]
-    v = next(e for e in at.get("data_editor") if "Premium" in e.value.columns).value.set_index("Stock").loc["REDCO"]
+    ed = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
+    v = _scan_row(ed, "REDCO", nxt)
+    after = ex.monthly_expiry(nxt.year + (nxt.month == 12), nxt.month % 12 + 1)
+    assert _scan_row(ed, "REDCO", after)["Numbers from"] == "Model estimate"     # no prices loaded for that month
     assert pick is not None and pick[0] != 120.0                           # a listed strike, not the model's
     assert v["Strike"] == pick[0] and v["Premium"] == pick[1]
     assert v["Numbers from"].startswith("NSE prices · 28-Dec 10:15")
@@ -2420,8 +2451,58 @@ def test_v328_scan_uses_saved_nse_prices(monkeypatch):
     ed = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
     at.session_state[ed.key] = {"edited_rows": {0: {"Premium": 9.99}}, "added_rows": [], "deleted_rows": []}
     at.run()
-    v2 = next(e for e in at.get("data_editor") if "Premium" in e.value.columns).value.set_index("Stock").loc["REDCO"]
+    v2 = _scan_row(next(e for e in at.get("data_editor") if "Premium" in e.value.columns), "REDCO", nxt)
     assert v2["Premium"] == 9.99 and v2["Numbers from"].startswith("You")
     # loaded prices are listed and can be removed
     lst = next(f.value for f in at.dataframe if "Prices as on" in f.value.columns)
     assert lst.iloc[0]["Stock"] == "REDCO" and lst.iloc[0]["Strikes"] == 9
+
+
+def test_v329_valuation_tables_and_strikes_everywhere(monkeypatch):
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    import pandas as pd
+    import streamlit as st
+
+    from core import expiry as ex
+
+    st.cache_data.clear()
+    store = _v323_setup(monkeypatch)
+    at = app("screens/scans.py")
+    next(b for b in at.button if b.key == "dma_fetch_now").click()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    today = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    nxt = ex.next_month_expiry(today)
+    after = ex.monthly_expiry(nxt.year + (nxt.month == 12), nxt.month % 12 + 1)
+    jan_col, feb_col = f"Strikes · {nxt:%b-%y}", f"Strikes · {after:%b-%y}"
+    # the 200 DMA put tables carry the strategy and both months' strikes for F&O stocks
+    dma_tables = [f.value for f in at.dataframe if "Put-ready" in f.value.columns]
+    red_row = next(v.set_index("Stock").loc["REDCO"] for v in dma_tables if "REDCO" in set(v["Stock"]))
+    assert {"Strategy", jan_col, feb_col} <= set(red_row.index)
+    if red_row["Strategy"] not in ("Wait",):
+        assert red_row[jan_col].startswith("Sell ") and " PE ₹" in red_row[jan_col]
+        assert red_row[feb_col].startswith("Sell ")
+    # valuation from a saved Screener.in export
+    store.save_frame("_shared", "valuations", pd.DataFrame({
+        "stock": ["REDCO", "GREENCO", "MIDCO", "OTHERCO"], "name": ["Redco", "Greenco", "Midco", "Other"],
+        "nse_code": ["REDCO", "GREENCO", "MIDCO", "OTHERCO"], "industry": ["Paints", "IT", "Auto", "X"],
+        "cmp": [134.0, 164.0, 134.0, 50.0], "pe": [20.0, 60.0, 30.0, 10.0], "ind_pe": [25.0, 35.0, 20.0, 12.0],
+        "hist_pe_3": [None] * 4, "hist_pe_5": [30.0, 40.0, 28.0, 15.0], "hist_pe_7": [None] * 4,
+        "hist_pe_10": [None] * 4, "median_pe": [None] * 4, "uploaded_at": [pd.Timestamp("2026-12-29")] * 4}))
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    lo = next(f.value for f in at.dataframe if "vs history" in f.value.columns and "REDCO" in set(f.value["Stock"]))
+    r = lo.set_index("Stock").loc["REDCO"]
+    assert r["P/E"] == "20.0" and r["5-year P/E"] == "30.0" and r["vs history"] == "-33%"
+    assert r["Industry P/E"] == "25.0" and r["vs industry"] == "-20%" and r["Valuation"] == "Cheap vs history and industry"
+    assert {jan_col, feb_col} <= set(lo.columns)
+    if r["Strategy"] != "Wait":
+        assert r["Strategy"].startswith("Naked put") and r[jan_col].startswith("Sell ") and "Buy" in r[jan_col]
+    hi = next(f.value for f in at.dataframe if "vs history" in f.value.columns and "GREENCO" in set(f.value["Stock"]))
+    g = hi.set_index("Stock")
+    assert set(g.index) == {"GREENCO", "MIDCO"}                                   # OTHERCO is not tracked
+    assert g.at["GREENCO", "Strategy"] == "No options (not in F&O)" and g.at["GREENCO", jan_col] == ""
+    at.toggle(key="val_only_tracked").set_value(False).run()
+    assert any("OTHERCO" in set(f.value["Stock"]) for f in at.dataframe if "vs history" in f.value.columns)

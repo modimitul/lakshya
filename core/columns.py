@@ -57,18 +57,37 @@ def _label(col: str, column_config: dict | None) -> str:
     return col
 
 
+def _is_full(cols: list[str], first: list[str], hidden: list[str]) -> bool:
+    """A saved layout that orders (nearly) every column — as the Position list saves — rather than an old
+    'these first' pick of a few."""
+    known = set(first) | set(hidden)
+    return len(known & set(cols)) >= 0.75 * len(cols)
+
+
+def full_order(columns, first: list[str], hidden: list[str] | None = None) -> list[str]:
+    """Every column (hidden ones included) in the saved order. Columns added to the table since the layout
+    was saved go next to the column they follow in the usual order (so a new column appears where it
+    belongs, not at the far end); with an old partial layout they follow at the end."""
+    cols = [str(c) for c in columns]
+    out = [c for c in first if c in cols]
+    missing = [c for c in cols if c not in out]
+    if not missing:
+        return out
+    if not _is_full(cols, first, hidden or []):
+        return out + missing
+    for i, c in enumerate(cols):
+        if c in out:
+            continue
+        j = i - 1
+        while j >= 0 and cols[j] not in out:
+            j -= 1
+        out.insert(out.index(cols[j]) + 1 if j >= 0 else 0, c)
+    return out
+
+
 def order(columns, first: list[str], hidden: list[str]) -> list[str]:
-    """Picked columns first (in the order picked), then the rest in their usual order; hidden ones dropped."""
-    cols = [str(c) for c in columns]
-    head = [c for c in first if c in cols and c not in hidden]
-    return head + [c for c in cols if c not in head and c not in hidden]
-
-
-def full_order(columns, first: list[str]) -> list[str]:
-    """Every column (hidden ones included) in the saved order, new columns at the end."""
-    cols = [str(c) for c in columns]
-    head = [c for c in first if c in cols]
-    return head + [c for c in cols if c not in head]
+    """Saved order with hidden columns dropped (see full_order for columns added since)."""
+    return [c for c in full_order(columns, first, hidden) if c not in hidden]
 
 
 def apply_moves(current: list[str], moves: dict[str, int]) -> list[str]:
@@ -107,7 +126,7 @@ def arrange(table_id: str | None, columns, column_config: dict | None = None,
             pop = st.popover("⚙ Columns", key=f"colpop_{table_id}", type="tertiary",
                              help="Choose the order of the columns and which to hide — saved for your login.")
         with pop:
-            full = full_order(cols, first)
+            full = full_order(cols, first, hidden)
             ver = st.session_state.get(f"_colver_{table_id}", 0)
             grid = pd.DataFrame({"Position": range(1, len(full) + 1),
                                  "Column": [labels.get(c, c) for c in full],

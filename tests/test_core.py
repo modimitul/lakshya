@@ -1682,3 +1682,110 @@ def test_v328_real_prices_drive_strike_premium_and_insurance():
     m = quote_metrics(spot=1050.0, strike=980.0, premium=3.0, tau=20 / 252, hv=0.22, kind="put",
                       strategy="Bull put spread", hedge_strike=920.0, hedge_premium=0.8)
     assert m["hedge_strike"] == 920.0 and m["net_credit"] == 2.2 and m["max_loss"] == 57.8   # 60 gap − 2.20
+
+
+# ---------------------------------------------------------------- v3.29 --
+def test_v329_streaks_count_candle_colour_and_closes():
+    from core import dma
+
+    d = pd.bdate_range(end="2026-12-29", periods=30)
+    close = [100.0] * 18 + [99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88]      # 12 lower closes in a row
+    opn = [100.0] * 18 + [c - 0.5 if i % 4 == 0 else c + 0.5 for i, c in enumerate(close[18:])]   # some gap-downs
+    rows = [{"stock": "GAPCO", "date": x, "open": o, "high": max(o, c) + 0.2, "low": min(o, c) - 0.2, "close": c}
+            for x, o, c in zip(d, opn, close)]
+    up = [{"stock": "UPCO", "date": x, "open": 100 + i, "high": 101.5 + i, "low": 99.5 + i, "close": 101 + i}
+          for i, x in enumerate(d)]
+    s = dma.streaks_from_history(pd.DataFrame(rows + up)).set_index("stock")
+    assert s.at["GAPCO", "down"] == 12                       # closes below the day before: 12 in a row
+    assert s.at["GAPCO", "red"] < 12                         # by candle colour the gap-down days break the run
+    assert s.at["GAPCO", "red_move"] == -12.0                # over the longer of the two runs
+    assert s.at["UPCO", "green"] == 30 and s.at["UPCO", "up"] == 29 and s.at["UPCO", "high_breaks"] == 29
+    assert s.at["UPCO", "red"] == 0 and s.at["UPCO", "down"] == 0
+    assert dma.streaks_from_history(pd.DataFrame()).empty
+
+
+def test_v329_screener_export_and_valuation_strategy():
+    import pytest
+
+    from core import screener_import as si
+
+    csv_text = ("S.No.,Name,NSE Code,Industry,Current Price,Price to Earning,Industry PE,Historical PE 5Years,"
+                "Historical PE 3Years,Operating profit 5Years\n"
+                '1,Reliance Industries,RELIANCE,Refineries,"1,232.70",24.1,18.5,26.3,25.0,12\n'
+                "2,Tata Consultancy,TCS,IT - Software,3100,22.0,27.5,29.0,28.1,10\n"
+                "3,Some Co Ltd,,Misc,100,-5,20,15,14,1\n")
+    t, notes = si.read(csv_text.encode(), "export.csv")
+    assert list(t.columns) == si.VAL_COLUMNS[1:]
+    assert t.at[0, "pe"] == 24.1 and t.at[0, "ind_pe"] == 18.5 and t.at[0, "hist_pe_5"] == 26.3
+    assert t.at[0, "cmp"] == 1232.70 and t.at[1, "hist_pe_3"] == 28.1 and t["hist_pe_10"].isna().all()
+    assert notes == []                                                        # everything needed is there
+    sl = pd.DataFrame({"stock": ["RELIANCE", "TCS", "SOME CO"], "ticker": ["RELIANCE", "", ""]})
+    m = si.match_stocks(t, sl, {"RELIANCE", "TCS"})
+    assert list(m) == ["RELIANCE", "TCS", "SOME CO"]                          # by code, by code, by name
+    t2, notes2 = si.read(b"Name,P/E\nX,10\n", "x.csv")
+    assert any("Industry PE" in n for n in notes2) and any("historical" in n for n in notes2)
+    with pytest.raises(si.ScreenerImportError):
+        si.read(b"Name,Price\nX,10\n", "x.csv")
+    # cheap / expensive against history and industry
+    assert si.view_of(20, 30, 25) == "Cheap vs history and industry"
+    assert si.view_of(40, 30, 35) == "Expensive vs history and industry"
+    assert si.view_of(24.1, 26.3, 18.5) == "Cheap vs history, expensive vs industry"
+    assert si.view_of(20, 30, None) == "Cheap vs history"
+    kw = dict(state="", held=False, large_cap=True, index=False)
+    assert si.strategy_for("Cheap vs history and industry", fno=True, below=False, falling=False, **kw)[0] \
+        == "Naked put (buy-list price) or bull put spread"
+    assert si.strategy_for("Cheap vs history and industry", fno=True, below=True, falling=True, **kw)[0] == "Wait"
+    assert si.strategy_for("Expensive vs history and industry", fno=True, below=True, falling=False, **kw)[0] \
+        == "Bear call spread"
+    assert si.strategy_for("Expensive vs history and industry", fno=True, below=False, falling=False,
+                           state="", held=True, large_cap=True, index=False)[0] == "Covered call"
+    assert si.strategy_for("Expensive vs history and industry", fno=True, below=False, falling=False, **kw)[0] == "Skip"
+    mixed = "Cheap vs history, expensive vs industry"
+    assert si.strategy_for(mixed, fno=True, below=True, falling=True, **kw)[0] == "Bear call spread"
+    assert si.strategy_for(mixed, fno=True, below=False, falling=False, **kw)[0] == "Bull put spread"
+    assert si.strategy_for(mixed, fno=True, below=True, falling=False, **kw)[0] == "Iron condor (far OTM)"
+    assert si.strategy_for("Cheap vs history and industry", fno=False, below=False, falling=False, **kw)[0] \
+        == "No options (not in F&O)"
+
+
+def test_v329_legs_for_every_strategy():
+    import datetime as dt
+
+    import numpy as np
+
+    from core import legs
+
+    rng = np.random.default_rng(3)
+    c = pd.Series(1000 * np.exp(np.cumsum(rng.normal(0, 0.015, 300))))
+    jan, feb = dt.date(2027, 1, 25), dt.date(2027, 2, 23)
+    today = dt.date(2026, 12, 30)
+    p = legs.plan("Bull put spread", closes=c, expiry=jan, today=today)
+    assert p["kind"] == "put_spread" and p["text"].startswith("Sell ") and " PE ₹" in p["text"] and "+ Buy " in p["text"]
+    assert p["source"] == "model" and p["max_loss"] > 0 and p["net"] > 0
+    k_sell = float(p["text"].split()[1].replace(",", ""))
+    k_buy = float(p["text"].split("+ Buy ")[1].split()[0].replace(",", ""))
+    assert k_buy < k_sell                                                       # insurance below the sold put
+    bc = legs.plan("Bear call spread", closes=c, expiry=jan, today=today)
+    assert " CE ₹" in bc["text"] and float(bc["text"].split("+ Buy ")[1].split()[0].replace(",", "")) > \
+        float(bc["text"].split()[1].replace(",", ""))
+    later = legs.plan("Bull put spread", closes=c, expiry=feb, today=today)
+    assert later["net"] > p["net"]                                              # the later month pays more
+    ic = legs.plan("Iron condor (far OTM)", closes=c, expiry=jan, today=today)
+    assert ic["text"].count("Sell ") == 2 and ic["text"].count("Buy ") == 2
+    assert legs.plan("Naked put (buy-list price) or bull put spread", closes=c, expiry=jan,
+                     today=today)["text"].count("Buy ") == 1
+    assert legs.plan("Covered call", closes=c, expiry=jan, today=today)["text"].endswith("against shares you hold")
+    for no in ("Skip", "Wait", "No options (not in F&O)", "Not in F&O — no options"):
+        assert legs.plan(no, closes=c, expiry=jan, today=today)["text"] == ""
+    assert legs.text_for("put_spread", 1130, 3.3, 1080, 1.7, "put") == "Sell 1,130 PE ₹3.30 + Buy 1,080 PE ₹1.70 (net ₹1.60)"
+    assert legs.text_for("call_spread", 247.5, 2.0, 260, 0.5, "call").startswith("Sell 247.5 CE ₹2.00 + Buy 260 CE")
+
+
+def test_v329_new_columns_keep_their_place_in_saved_layouts():
+    from core.columns import order
+
+    cols = ["Month", "Stock", "Spot", "Strategy", "Strikes", "Strike", "Premium", "Bid / Ask", "Edge", "Sell"]
+    saved = ["Month", "Stock", "Spot", "Strategy", "Strike", "Premium", "Edge"]          # saved before the new columns
+    assert order(cols, saved, ["Sell"]) == ["Month", "Stock", "Spot", "Strategy", "Strikes", "Strike", "Premium",
+                                            "Bid / Ask", "Edge"]
+    assert order(["Stock", "Qty", "Avg", "CMP", "Days held"], ["CMP"], []) == ["CMP", "Stock", "Qty", "Avg", "Days held"]

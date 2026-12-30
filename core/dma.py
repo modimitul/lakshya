@@ -588,6 +588,61 @@ def broken_table(held: pd.DataFrame, market: pd.DataFrame) -> pd.DataFrame:
 HISTORY_COLUMNS = ["stock", "date", "open", "high", "low", "close"]
 
 
+def streaks_from_history(history: pd.DataFrame) -> pd.DataFrame:
+    """Per stock, counted back from its latest session:
+    red / green   = candles in a row closing below / above their own open (the candle's colour);
+    down / up     = sessions in a row closing below / above the previous close (a "red day" in most apps);
+    low / high breaks = sessions in a row whose low / high went under / over the previous session's.
+    Also the move over the longer red or green run, the last close and the latest candle's levels."""
+    cols = ["stock", "red", "green", "down", "up", "red_move", "green_move", "low_breaks", "high_breaks",
+            "last_date", "last_close", "day_high", "day_low", "prev_high", "prev_low"]
+    if history is None or history.empty:
+        return pd.DataFrame(columns=cols)
+
+    def run(flags) -> int:
+        n = 0
+        for f in reversed(list(flags)):
+            if not f:
+                break
+            n += 1
+        return n
+
+    out = []
+    h = history.copy()
+    h["date"] = pd.to_datetime(h["date"], errors="coerce")
+    for c in ("open", "high", "low", "close"):
+        h[c] = pd.to_numeric(h[c], errors="coerce")
+    for stock, g in h.dropna(subset=["date", "close"]).sort_values("date").groupby("stock"):
+        g = g.drop_duplicates("date", keep="last")
+        c = g["close"].to_numpy()
+        o = g["open"].to_numpy()
+        has_open = g["open"].notna().all()
+        red = run(c < o) if has_open else 0
+        green = run(c > o) if has_open else 0
+        prev = g["close"].shift(1).to_numpy()
+        down = run((c < prev)[1:]) if len(c) > 1 else 0
+        up = run((c > prev)[1:]) if len(c) > 1 else 0
+        lows = g["low"].to_numpy()
+        highs = g["high"].to_numpy()
+        lb = run((lows[1:] < lows[:-1])) if len(c) > 1 and g["low"].notna().all() else 0
+        hb = run((highs[1:] > highs[:-1])) if len(c) > 1 and g["high"].notna().all() else 0
+
+        def move(n_red_open, n_close):
+            n = max(n_red_open, n_close)
+            if n and len(c) > n and c[-1 - n]:
+                return round((c[-1] / c[-1 - n] - 1) * 100, 2)
+            return float("nan")
+
+        out.append({"stock": stock, "red": int(red), "green": int(green), "down": int(down), "up": int(up),
+                    "red_move": move(red, down), "green_move": move(green, up),
+                    "low_breaks": int(lb), "high_breaks": int(hb), "last_date": g["date"].iloc[-1],
+                    "last_close": float(c[-1]), "day_high": float(highs[-1]) if len(highs) else float("nan"),
+                    "day_low": float(lows[-1]) if len(lows) else float("nan"),
+                    "prev_high": float(highs[-2]) if len(highs) > 1 else float("nan"),
+                    "prev_low": float(lows[-2]) if len(lows) > 1 else float("nan")})
+    return pd.DataFrame(out, columns=cols)
+
+
 def histories_to_frame(histories: dict, previous: pd.DataFrame | None = None) -> pd.DataFrame:
     """{stock: OHLC frame or Close series} -> one long table; stocks not refreshed keep their rows."""
     parts = []

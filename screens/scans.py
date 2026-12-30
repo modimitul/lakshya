@@ -147,6 +147,31 @@ def _ath_info(names, market: pd.DataFrame, history: pd.DataFrame) -> dict:
     return out
 
 
+def _default_months(today) -> list:
+    """Next month and the month after (in December: January and February)."""
+    from core import expiry as _exp
+
+    nxt = _exp.next_month_expiry(today)
+    after = _exp.monthly_expiry(nxt.year + (nxt.month == 12), nxt.month % 12 + 1)
+    return [nxt, after]
+
+
+def _month_choices(today) -> list:
+    from core import expiry as _exp
+
+    return sorted(set(_exp.upcoming_expiries(today, 4)) | set(_default_months(today)))
+
+
+def _scan_months(today) -> list:
+    """The expiry months picked in the option-selling scan (default: next month and the month after)."""
+    import datetime as _dt
+
+    got = st.session_state.get("scan_months")
+    if got:
+        return [_dt.date.fromisoformat(x) for x in got]
+    return _default_months(today)
+
+
 CHAIN_FRAME = "option_chain"
 CHAIN_META = ["stock", "expiry", "spot", "as_of", "source", "uploaded_at"]
 
@@ -325,6 +350,7 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
     from core import dma as _dma
     from core import expiry as _exp
     from core import chain_reader as cr
+    from core import legs as _legs
     from core.option_scan import EDGE_HELP, STRATEGY_MEANING, bs_price, hedge_width, quote_metrics, strategy_short
 
     st.markdown("#### Option-selling scan — probability strikes, backtested on each stock")
@@ -342,19 +368,22 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
         return
     meta = state.get_meta()
     today = _today_ist()
-    exps = _exp.upcoming_expiries(today, 3)
-    nxt = _exp.next_month_expiry(today)
-    if nxt not in exps:
-        exps = sorted(set(exps) | {nxt})
+    exps = _month_choices(today)
     c2, c1, c3, c4, c5 = st.columns([2, 1, 1, 1, 1])
     prob = c1.selectbox("Chance of expiring worthless", [0.85, 0.90, 0.95], index=1, key="os_prob",
                         format_func=lambda v: f"{int(v * 100)}%")
-    exp_iso = c2.selectbox("Expiry month", [e.isoformat() for e in exps], index=exps.index(nxt), key="os_expiry",
-                           format_func=lambda v: _exp.label(_dt.date.fromisoformat(v), today),
-                           help="NSE monthly options expire on the last Tuesday (the trading day before, if that "
-                                "is a holiday). Next month is chosen by default.")
-    expiry = _dt.date.fromisoformat(exp_iso)
-    horizon = max(3, _exp.sessions_until(today, expiry))
+    picked = c2.multiselect("Expiry months", [e.isoformat() for e in exps],
+                            default=[e.isoformat() for e in _default_months(today)], key="os_expiries",
+                            format_func=lambda v: _exp.label(_dt.date.fromisoformat(v), today),
+                            help="NSE monthly options expire on the last Tuesday (the trading day before, if that "
+                                 "is a holiday). Next month and the month after are shown by default — the later "
+                                 "month pays more premium for the same distance.")
+    months = sorted(_dt.date.fromisoformat(v) for v in picked)
+    st.session_state["scan_months"] = [m.isoformat() for m in months]
+    if not months:
+        st.info("Pick at least one expiry month.")
+        return
+    expiry = months[0]
     decay = c3.number_input("Book profit at (% decay)", 30, 90, int(meta.get("tb_target_decay", 50)), 5,
                             key="os_decay") / 100.0
     stop = c4.number_input("Stop at (× premium)", 1.5, 4.0, float(meta.get("tb_stop_multiple", 2.0)), 0.5,
@@ -400,10 +429,17 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
     scan_names = [n for n in names if n not in skip_names]
 
     stamp = str(pd.to_datetime(market["updated_at"], errors="coerce").max())
+    parts = []
     with st.spinner("Backtesting the rule on each F&O stock…"):
-        res = _run_option_scan(stamp, history, market, tuple(scan_names), tuple(sorted(big)), tuple(sorted(indices)),
-                               float(prob), int(horizon), float(decay), float(stop), float(ivp),
-                               exp_iso, today.isoformat()) if scan_names else pd.DataFrame()
+        for e in months:
+            if not scan_names:
+                break
+            part = _run_option_scan(stamp, history, market, tuple(scan_names), tuple(sorted(big)),
+                                    tuple(sorted(indices)), float(prob), int(max(3, _exp.sessions_until(today, e))),
+                                    float(decay), float(stop), float(ivp), e.isoformat(), today.isoformat())
+            if not part.empty:
+                parts.append(part.assign(expiry=e))
+    res = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
     if near_high:
         mk_state = _dma.normalise_market(market).set_index("stock")["state"]
         for r in near_high:
@@ -421,19 +457,26 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
         v = pd.to_numeric(v, errors="coerce")
         return f"{v:.{d}f}%" if pd.notna(v) else ""
 
-    _chain_section(sorted(set(names)), exps, expiry, today, stock_list, _dma.normalise_market(market))
-    chains = _load_chains()
-    chains = chains[chains["expiry"] == expiry]
+    _chain_section(sorted(set(names)), sorted(set(exps) | set(months)), expiry, today, stock_list,
+                   _dma.normalise_market(market))
+    chains_all = _load_chains()
+    chains_all = chains_all[chains_all["expiry"].isin(months)]
     _apply_quote_edits(today)
     quotes = _load_quotes()
-    trade = res[~res["strategy"].isin(["Skip"])].copy()
+    trade = res[~res["strategy"].isin(["Skip"])].copy() if "strategy" in res.columns else pd.DataFrame()
     if not trade.empty:
         trade["_wait"] = trade["wait"].fillna(False).astype(bool) if "wait" in trade.columns else False
-        trade = trade.sort_values(["_wait", "bt_expectancy_pct_prem"], ascending=[True, False])
-        month_txt = f"{expiry:%b-%Y} ({expiry:%d-%b})"
+        # one block per stock (best past result first, stocks to wait for last), months in order inside it
+        rank = (trade.assign(_k=trade["bt_expectancy_pct_prem"].where(~trade["_wait"], -1e9))
+                .groupby("stock")["_k"].max().sort_values(ascending=False))
+        trade["_rank"] = trade["stock"].map({k: i for i, k in enumerate(rank.index)})
+        trade = trade.sort_values(["_rank", "expiry"]).reset_index(drop=True)
         rows, meta_rows = [], []
         for _, r in trade.iterrows():
             side = r["side"]
+            expiry = r["expiry"]
+            month_txt = f"{expiry:%b-%Y} ({expiry:%d-%b})"
+            chains = chains_all[chains_all["expiry"] == expiry]
             hit = quotes[(quotes["stock"] == r["stock"]) & (quotes["side"] == side) & (quotes["expiry"] == expiry)]
             q = hit.iloc[-1] if not hit.empty else None
             hv = float(r["hv"]) / 100.0
@@ -501,9 +544,11 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                 edge = edge.replace("⏳ Wait", "⏳ Made money in past test, but wait")
             exit_txt = ((("below" if side == "put" else "above") + f" ₹{mx['spot_stop']:,.0f} "
                          f"({mx['stop_reason']})") if pd.notna(mx["spot_stop"]) else "")
+            strikes_txt = _legs.text_for(_legs.kind_of(r["strategy"]), strike, prem, mx["hedge_strike"],
+                                         mx["hedge_premium"], side)
             rows.append({          # default order (the ⚙ Columns button can change it per login)
                 "Month": month_txt, "Stock": r["stock"], "Spot": _m(spot), "Strategy": r["strategy"],
-                "Strike": strike, "Premium": prem, "Bid / Ask": ba_txt,
+                "Strikes": strikes_txt, "Strike": strike, "Premium": prem, "Bid / Ask": ba_txt,
                 "Probability of profit": _p(mx["pop"]), "Chance OTM": _p(mx["chance_otm"]),
                 "Max loss / share": maxloss, "Insurance (buy)": hedge, "Breakeven": _m(mx["breakeven"]),
                 "Exit on a close": exit_txt,
@@ -525,6 +570,10 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                      "the chosen chance of expiring worthless. Without: the model's strike, rounded to a typical NSE "
                      "strike gap. Type a strike to override."),
             "Month": st.column_config.TextColumn("Month", help="Contract month and its expiry day."),
+            "Strikes": st.column_config.TextColumn(
+                "Strikes", width=420,
+                help="Every leg of the strategy with its strike and premium: what to sell and, for a spread, what to "
+                     "buy as insurance (net = premium kept per share)."),
             "Premium": st.column_config.NumberColumn(
                 "Premium ✏️", format="localized", min_value=0.0,
                 help="Per share. From the NSE prices you loaded (last traded price, or the middle of bid and ask when "
@@ -558,9 +607,9 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                        disabled=[c for c in view.columns if c not in ("Strike", "Premium")])
         b1, b2 = st.columns([1, 3])
         if b1.button("Reset to model numbers", key="os_quotes_reset",
-                     help="Forget the strikes and premiums typed for this expiry month."):
+                     help="Forget the strikes and premiums typed for the months shown."):
             q = _load_quotes()
-            _save_quotes(q[q["expiry"] != expiry], today)
+            _save_quotes(q[~q["expiry"].isin(months)], today)
             state.bump("os_quotes_ver")
             st.rerun()
         b2.caption("Per share. Edit **Strike ✏️** and **Premium ✏️** with the real numbers from your broker — they "
@@ -583,7 +632,7 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                   "capped, and the most you can lose per share (gap between the strikes − net premium kept).")
         with st.expander(f"Past results and exit rules for each trade ({len(view)})"):
             det = pd.DataFrame({
-                "Stock": trade["stock"].values, "Sell": view["Sell"].values,
+                "Month": view["Month"].values, "Stock": trade["stock"].values, "Sell": view["Sell"].values,
                 "Past trades": trade["bt_trades"].map(lambda v: f"{int(v)}").values,
                 "Won with the stop": trade["bt_win_rate"].map(lambda v: _p(v, 0)).values,
                 "Won if held to expiry": trade["bt_expiry_win_rate"].map(lambda v: _p(v, 0)).values,
@@ -608,104 +657,262 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
     else:
         st.info("No F&O stock passes right now — every candidate either lacks a clear trend, sits near its lifetime "
                 "high or lost money on its own history with these settings. That is the scan doing its job.")
-    skipped = res[res["strategy"] == "Skip"]
+    skipped = res[res["strategy"] == "Skip"] if "strategy" in res.columns else res
     if not skipped.empty:
-        with st.expander(f"Skipped F&O stocks ({len(skipped)}) and why"):
-            sv = pd.DataFrame({"Stock": skipped["stock"], "Trend": skipped["state"].fillna(""),
-                               "Why": skipped["why"], "Edge": skipped["edge"].fillna("")})
+        with st.expander(f"Skipped F&O stocks ({skipped['stock'].nunique()}) and why"):
+            exp_col = skipped["expiry"] if "expiry" in skipped.columns else pd.Series([pd.NaT] * len(skipped))
+            sv = pd.DataFrame({"Month": [f"{e:%b-%Y}" if pd.notna(e) else "All" for e in exp_col],
+                               "Stock": skipped["stock"].values, "Trend": skipped["state"].fillna("").values,
+                               "Why": skipped["why"].values, "Edge": skipped["edge"].fillna("").values})
             plain_table(sv, key="tbl_option_scan_skipped", full_height=len(sv) <= 25)
 
 
+def _index_names(names, stock_list) -> set:
+    sl_idx = set()
+    if stock_list is not None and not stock_list.empty and "sector" in stock_list.columns:
+        sl_idx = {str(x).strip().upper() for x in stock_list.loc[
+            stock_list["sector"].astype(str).str.upper().str.contains("INDEX"), "stock"]}
+    return {n for n in names if n in INDEX_NAMES or n in sl_idx}
+
+
+def _strike_columns(rows: list[tuple[str, str]], months: list, today, history: pd.DataFrame, indices: set) -> dict:
+    """{(stock, month): 'Sell … + Buy …'} for each (stock, strategy), with NSE prices where loaded."""
+    from core import dma as _dma
+    from core import legs as _legs
+    from core.chain_reader import CHAIN_COLUMNS
+
+    prob = float(st.session_state.get("os_prob", 0.90))
+    ivp = float(st.session_state.get("os_ivp", 10)) / 100.0
+    chains = _load_chains()
+    out = {}
+    for stock, strategy in rows:
+        if not _legs.kind_of(strategy):
+            continue
+        closes = _dma.closes_for(history, stock) if history is not None and not history.empty else None
+        for m in months:
+            ch = chains[(chains["stock"] == stock) & (chains["expiry"] == m)]
+            spot = float(ch["spot"].dropna().iloc[0]) if not ch.empty and ch["spot"].notna().any() else None
+            p = prob if "Far-OTM" not in strategy else max(prob, 0.95)
+            res = _legs.plan(strategy, closes=closes, expiry=m, today=today, prob=p, ivp=ivp, index=stock in indices,
+                             chain=ch[CHAIN_COLUMNS] if not ch.empty else None, spot=spot)
+            if res["text"]:
+                out[(stock, m)] = res["text"] + ("" if res["source"] == "NSE prices" else " · model")
+    return out
+
+
+VAL_FRAME = "valuations"
+
+
+def _valuation_section(market: pd.DataFrame, stock_list, held: pd.DataFrame, fno: set) -> None:
+    """Stocks below / above their historical P/E, with industry P/E, from the person's Screener.in export."""
+    import datetime as _dt
+
+    from core import dma as _dma
+    from core import screener_import as si
+
+    st.markdown("#### Valuation — P/E against the stock's own history and its industry (Screener.in)")
+    today = _today_ist()
+    vals = store.load_frame("_shared", VAL_FRAME)
+    with st.expander("📄 Upload a Screener.in screen export (CSV)", expanded=vals is None or vals.empty):
+        st.caption(
+            "On screener.in, run a screen that includes your stocks (for example *Market Capitalization > 1000*), "
+            "click **Edit columns** and add **Industry PE** and **Historical PE 5Years** (or 3 / 7 / 10 years), "
+            "then **Export** and upload the CSV here. Screener.in has no API and its terms are for personal use, so "
+            "the app never fetches from it — this file stays on your server. Uploading replaces the previous file.")
+        ver = state.version("val_upload_ver")
+        up = st.file_uploader("Screener.in export (CSV or Excel)", type=["csv", "xlsx"], key=f"val_file_{ver}")
+        if up is not None:
+            try:
+                tbl, notes = si.read(up.getvalue(), up.name)
+            except si.ScreenerImportError as exc:
+                st.error(str(exc))
+            else:
+                names = set(_dma.normalise_market(market)["stock"]) | (set(held["stock"]) if not held.empty else set())
+                tbl.insert(0, "stock", si.match_stocks(tbl, stock_list, names).values)
+                hit = int(tbl["stock"].isin(names).sum())
+                st.caption(f"Read **{len(tbl)} companies**; {hit} match stocks you track." + (" " + " ".join(notes)
+                                                                                          if notes else ""))
+                if st.button("Save this valuation data", type="primary", key=f"val_save_{ver}"):
+                    tbl["uploaded_at"] = pd.Timestamp.now()
+                    store.save_frame("_shared", VAL_FRAME, tbl.reset_index(drop=True))
+                    st.session_state["investbook_flash"] = f"Saved Screener.in valuations for {len(tbl)} companies."
+                    state.bump("val_upload_ver")
+                    st.rerun()
+    if vals is None or vals.empty:
+        st.caption("No valuation data yet.")
+        return
+    vals = vals.copy()
+    for c in si.VAL_COLUMNS:
+        if c not in vals.columns:
+            vals[c] = pd.NA
+    for c in ("pe", "ind_pe", "hist_pe_3", "hist_pe_5", "hist_pe_7", "hist_pe_10", "median_pe", "cmp"):
+        vals[c] = pd.to_numeric(vals[c], errors="coerce")
+    have = [c for c in ("hist_pe_5", "hist_pe_3", "hist_pe_10", "hist_pe_7", "median_pe") if vals[c].notna().any()]
+    up_at = pd.to_datetime(vals["uploaded_at"], errors="coerce").max() if "uploaded_at" in vals.columns else pd.NaT
+    c1, c2 = st.columns([1, 2])
+    if not have:
+        st.warning("The saved export has no historical P/E column — add **Historical PE 5Years** in Screener's Edit "
+                   "columns and upload again.")
+        return
+    basis = c1.selectbox("Compare P/E with", have, key="val_basis",
+                         format_func=lambda c: f"{si.HIST_LABELS[c]} historical P/E")
+    mk = _dma.normalise_market(market)
+    tracked = set(mk["stock"]) | (set(held["stock"]) if not held.empty else set())
+    only = c2.toggle("Only stocks I track", value=True, key="val_only_tracked",
+                     help="Holdings, the Stocks Management list and F&O stocks.")
+    if only:
+        vals = vals[vals["stock"].isin(tracked)]
+    vals = vals[vals["pe"].notna() & (vals["pe"] > 0) & vals[basis].notna() & (vals[basis] > 0)]
+    if vals.empty:
+        st.caption("No tracked stock in the export has a positive P/E and a historical P/E.")
+        return
+    mki = mk.set_index("stock")
+    big = _dma.large_caps(stock_list)
+    held_names = set(held["stock"]) if not held.empty else set()
+    indices = _index_names(set(vals["stock"]), stock_list)
+    months = _scan_months(today)
+    rows = []
+    for _, r in vals.iterrows():
+        stock = r["stock"]
+        m = mki.loc[stock] if stock in mki.index else None
+        state_txt = str(m["state"]) if m is not None and pd.notna(m["state"]) else ""
+        below = bool(m["below"]) if m is not None and pd.notna(m["below"]) else False
+        falling = str(m["dma_trend"] if m is not None else "").lower().startswith("fall")
+        view = si.view_of(r["pe"], r[basis], r["ind_pe"])
+        strat, why = si.strategy_for(view, fno=stock in fno, state=state_txt, below=below, falling=falling,
+                                     held=stock in held_names, large_cap=stock in big, index=stock in indices)
+        rows.append({"stock": stock, "industry": r["industry"], "pe": r["pe"], "hist": r[basis], "ind": r["ind_pe"],
+                     "view": view, "trend": state_txt, "strategy": strat, "why": why,
+                     "held": stock in held_names})
+    data = pd.DataFrame(rows)
+    history = store.load_frame("_shared", "price_history")
+    strikes = _strike_columns(list(zip(data["stock"], data["strategy"])), months, today, history, indices)
+
+    def _view(f: pd.DataFrame) -> pd.DataFrame:
+        out = pd.DataFrame({
+            "Stock": f["stock"].values, "Industry": f["industry"].fillna("").values,
+            "P/E": f["pe"].map(lambda v: f"{v:,.1f}").values,
+            f"{si.HIST_LABELS[basis]} P/E": f["hist"].map(lambda v: f"{v:,.1f}").values,
+            "vs history": ((f["pe"] / f["hist"] - 1) * 100).map(lambda v: f"{v:+.0f}%").values,
+            "Industry P/E": f["ind"].map(lambda v: f"{v:,.1f}" if pd.notna(v) else "—").values,
+            "vs industry": [f"{(a / b - 1) * 100:+.0f}%" if pd.notna(b) and b > 0 else "—"
+                            for a, b in zip(f["pe"], f["ind"])],
+            "Valuation": f["view"].values, "200 DMA trend": f["trend"].values,
+            "Strategy": f["strategy"].values,
+        })
+        for mth in months:
+            out[f"Strikes · {mth:%b-%y}"] = [strikes.get((x, mth), "") for x in f["stock"]]
+        out["Why"] = f["why"].values
+        out["Held"] = f["held"].map(lambda v: "Yes" if v else "").values
+        return out
+
+    lo = data[data["pe"] < data["hist"]].assign(_g=lambda f: f["pe"] / f["hist"]).sort_values("_g")
+    hi = data[data["pe"] >= data["hist"]].assign(_g=lambda f: f["pe"] / f["hist"]).sort_values("_g", ascending=False)
+    st.caption(f"P/E from your Screener.in export" + (f" (uploaded {up_at:%d-%b-%Y})" if pd.notna(up_at) else "")
+               + f", compared with its {si.HIST_LABELS[basis].lower()} historical P/E (Screener's average P/E over "
+               "that period) and the industry P/E. The strategy combines valuation with the 200 DMA trend: puts only "
+               "where the stock is cheap and the trend is not against you, call spreads only where it is expensive "
+               "and the trend has turned. Strikes for each expiry month use NSE prices where loaded, else model "
+               "estimates. A low P/E can also mean falling earnings — check the business. Not advice.")
+    st.markdown(f"🟢 **Below their {si.HIST_LABELS[basis].lower()} historical P/E** · {len(lo)} stock(s)")
+    if lo.empty:
+        st.caption("None.")
+    else:
+        plain_table(_view(lo), key="tbl_val_below", full_height=len(lo) <= 25)
+    st.markdown(f"🔴 **At or above their {si.HIST_LABELS[basis].lower()} historical P/E** · {len(hi)} stock(s)")
+    if hi.empty:
+        st.caption("None.")
+    else:
+        plain_table(_view(hi), key="tbl_val_above", full_height=len(hi) <= 25)
+
+
 def _candle_sections(held: pd.DataFrame, market: pd.DataFrame, stock_list) -> None:
-    """Candle streaks and previous-day high/low breaks for Large caps in this portfolio."""
+    """Candle streaks and previous-day high/low breaks, counted from the stored daily prices."""
     from core import dma as _dma
 
+    history = store.load_frame("_shared", "price_history")
+    st.markdown("#### Candle streaks — 7 or more in a row")
+    if history is None or history.empty:
+        st.caption("No daily prices yet — press **Fetch now**.")
+        return
     big = _dma.large_caps(stock_list)
-    mine = held[held["stock"].isin(big)] if not held.empty else held
-    st.markdown("#### Candle streaks — Large caps in your portfolio")
-    if held.empty:
-        st.caption("No Equity or ETF holdings.")
+    held_names = set(held["stock"]) if not held.empty else set()
+    c1, c2 = st.columns([2, 1])
+    scope = c1.radio("Stocks to scan", ["All stocks tracked", "All your holdings", "Large caps in your portfolio"],
+                     horizontal=True, key="candle_scope",
+                     help="Tracked = your holdings, the Stocks Management list and F&O stocks — everything the "
+                          "evening fetch covers.")
+    min_run = c2.number_input("At least (in a row)", min_value=3, max_value=30, value=7, step=1, key="candle_min")
+    data = _dma.streaks_from_history(history)
+    if scope == "All your holdings":
+        data = data[data["stock"].isin(held_names)]
+    elif scope == "Large caps in your portfolio":
+        data = data[data["stock"].isin(held_names & set(big))]
+    if data.empty:
+        st.caption("No stocks in this group have daily prices yet." if scope == "All stocks tracked" else
+                   ("No holdings with daily prices." if scope == "All your holdings" else
+                    "None of your holdings is marked **Large cap** in Stocks Management (Marketcap column)."))
         return
-    if mine.empty:
-        st.caption("None of your holdings is marked **Large cap** in Stocks Management, so there is nothing to scan. "
-                   "Set the Marketcap column there.")
-        return
-    mk = market.set_index("stock")
-    rows = []
-    for _, h in mine.iterrows():
-        if h["stock"] not in mk.index:
-            continue
-        r = mk.loc[h["stock"]]
-        rows.append({"stock": h["stock"], "qty": h["qty"], "avg": h["avg"], **{k: r.get(k) for k in (
-            "last_close", "day_open", "day_high", "day_low", "prev_high", "prev_low", "red_streak", "green_streak",
-            "streak_change_pct", "low_break_days", "high_break_days", "dma200", "candle_date")}})
-    data = pd.DataFrame(rows)
-    if data.empty or data["red_streak"].isna().all():
-        st.caption("No candle data yet for your Large caps — press **Fetch now**.")
-        return
-    for c in ("red_streak", "green_streak", "low_break_days", "high_break_days"):
-        data[c] = pd.to_numeric(data[c], errors="coerce")
-    asof = pd.to_datetime(data["candle_date"], errors="coerce").max()
+    qty = held.set_index("stock")["qty"] if not held.empty else pd.Series(dtype=float)
+    dma = _dma.normalise_market(market).set_index("stock")["dma200"]
+    asof = pd.to_datetime(data["last_date"], errors="coerce").max()
 
     def _money(v):
         v = pd.to_numeric(v, errors="coerce")
         return inr(v, 2) if pd.notna(v) else ""
 
-    def _streak_view(f: pd.DataFrame, col: str) -> pd.DataFrame:
+    def _streak_view(f: pd.DataFrame, a: str, b: str, mv: str) -> pd.DataFrame:
         return pd.DataFrame({
-            "Stock": f["stock"], "Held": f["qty"].map(lambda v: f"{v:,.0f}"),
-            "Candles in a row": f[col].map(lambda v: f"{int(v)}"),
-            "Move over the streak": f["streak_change_pct"].map(
-                lambda v: f"{v:+.2f}%" if pd.notna(pd.to_numeric(v, errors="coerce")) else ""),
-            "Last close": f["last_close"].map(_money), "Avg cost": f["avg"].map(_money),
-            "200 DMA": f["dma200"].map(_money),
+            "Stock": f["stock"].values,
+            "Candle colour in a row": f[a].map(lambda v: f"{int(v)}").values,
+            "Closes vs previous in a row": f[b].map(lambda v: f"{int(v)}").values,
+            "Move over the run": f[mv].map(lambda v: f"{v:+.2f}%" if pd.notna(v) else "").values,
+            "Last close": f["last_close"].map(_money).values,
+            "200 DMA": f["stock"].map(lambda x: _money(dma.get(x))).values,
+            "Held": f["stock"].map(lambda x: f"{qty[x]:,.0f}" if x in qty.index else "—").values,
         })
 
-    st.caption("Consecutive daily candles closing below their open (red) or above it (green), counted back from the "
-               "latest session" + (f" ({asof:%d-%b-%y})" if pd.notna(asof) else "") + ". 7 or more in a row is rare "
-               "and often stretched — a red run into support can set up a pullback entry; a green run is no place to "
-               "chase.")
-    c1, c2 = st.columns(2)
-    red = data[data["red_streak"].between(7, 9)].sort_values("red_streak", ascending=False)
-    green = data[data["green_streak"].between(7, 9)].sort_values("green_streak", ascending=False)
-    red_long = data[data["red_streak"] >= 10].sort_values("red_streak", ascending=False)
-    green_long = data[data["green_streak"] >= 10].sort_values("green_streak", ascending=False)
-
-    def _long_note(f: pd.DataFrame, col: str) -> None:
-        if not f.empty:
-            st.caption("Also running 10+ days: " + ", ".join(f"{r['stock']} ({int(r[col])})" for _, r in f.iterrows()))
-
-    with c1:
-        st.markdown("🔴 **7–9 red candles in a row**")
+    st.caption("Two ways of counting, both from the latest session" + (f" ({asof:%d-%b-%y})" if pd.notna(asof) else "")
+               + ": **Candle colour** — each candle closed below its own open (red) or above it (green); **Closes vs "
+               "previous** — each close was below (red) or above (green) the day before, as most apps colour a day. "
+               "A gap-down day that closes above its open is green by colour but red by close, so the two can differ; "
+               f"a stock is listed when either count reaches {min_run}. Long runs are rare and often stretched — a red "
+               "run into support can set up a pullback entry; a green run is no place to chase.")
+    red = data[data[["red", "down"]].max(axis=1) >= min_run].assign(_n=lambda f: f[["red", "down"]].max(axis=1))
+    green = data[data[["green", "up"]].max(axis=1) >= min_run].assign(_n=lambda f: f[["green", "up"]].max(axis=1))
+    k1, k2 = st.columns(2)
+    with k1:
+        st.markdown(f"🔴 **{min_run}+ red in a row** · {len(red)} stock(s)")
         if red.empty:
             st.caption("None right now.")
         else:
-            plain_table(_streak_view(red, "red_streak"), key="tbl_red_streak", full_height=True)
-        _long_note(red_long, "red_streak")
-    with c2:
-        st.markdown("🟢 **7–9 green candles in a row**")
+            plain_table(_streak_view(red.sort_values("_n", ascending=False), "red", "down", "red_move"),
+                        key="tbl_red_streak", full_height=len(red) <= 25)
+    with k2:
+        st.markdown(f"🟢 **{min_run}+ green in a row** · {len(green)} stock(s)")
         if green.empty:
             st.caption("None right now.")
         else:
-            plain_table(_streak_view(green, "green_streak"), key="tbl_green_streak", full_height=True)
-        _long_note(green_long, "green_streak")
+            plain_table(_streak_view(green.sort_values("_n", ascending=False), "green", "up", "green_move"),
+                        key="tbl_green_streak", full_height=len(green) <= 25)
 
-    st.markdown("#### Breaking the previous day's low or high — Large caps in your portfolio")
+    st.markdown("#### Breaking the previous day's low or high")
     min_days = st.number_input("Show stocks breaking for at least (days in a row)", min_value=1, max_value=20,
                                value=2, step=1, key="scan_break_min")
     brk = []
     for _, r in data.iterrows():
-        lo, hi = r["low_break_days"], r["high_break_days"]
-        if pd.notna(lo) and lo >= min_days:
-            brk.append({"Stock": r["stock"], "Breaking": "🔻 Daily low (lower lows)", "Days in a row": int(lo),
+        held_txt = f"{qty[r['stock']]:,.0f}" if r["stock"] in qty.index else "—"
+        if r["low_breaks"] >= min_days:
+            brk.append({"Stock": r["stock"], "Breaking": "🔻 Daily low (lower lows)", "Days in a row": int(r["low_breaks"]),
                         "Today": _money(r["day_low"]), "Previous day": _money(r["prev_low"]),
-                        "Last close": _money(r["last_close"]), "Held": f"{r['qty']:,.0f}"})
-        if pd.notna(hi) and hi >= min_days:
-            brk.append({"Stock": r["stock"], "Breaking": "🔺 Daily high (higher highs)", "Days in a row": int(hi),
-                        "Today": _money(r["day_high"]), "Previous day": _money(r["prev_high"]),
-                        "Last close": _money(r["last_close"]), "Held": f"{r['qty']:,.0f}"})
+                        "Last close": _money(r["last_close"]), "Held": held_txt})
+        if r["high_breaks"] >= min_days:
+            brk.append({"Stock": r["stock"], "Breaking": "🔺 Daily high (higher highs)",
+                        "Days in a row": int(r["high_breaks"]), "Today": _money(r["day_high"]),
+                        "Previous day": _money(r["prev_high"]), "Last close": _money(r["last_close"]),
+                        "Held": held_txt})
     if not brk:
-        st.caption(f"No Large cap holding has broken its previous day's low or high {min_days}+ days in a row.")
+        st.caption(f"No stock in this group has broken its previous day's low or high {min_days}+ days in a row.")
     else:
         bt = pd.DataFrame(brk).sort_values(["Days in a row", "Stock"], ascending=[False, True])
         bt["Days in a row"] = bt["Days in a row"].map(str)
@@ -756,6 +963,7 @@ def _dma_section() -> None:
         st.info("No 200 DMA data yet — press **Fetch now** (the server also fetches it every weekday evening).")
         return
     _option_scan_section(market, stock_list, fno)
+    _valuation_section(market, stock_list, held, fno)
     _candle_sections(held, market, stock_list)
 
     def _num(v, d=2):
@@ -800,6 +1008,37 @@ def _dma_section() -> None:
         st.warning("No stock is marked F&O yet. Tick the **F&O** column in Stocks Management (stocks you trade "
                    "futures or options on are ticked automatically), or switch off *Only F&O stocks*.")
     above = scan[~scan["below"].astype(bool)] if not scan.empty else scan
+    # strategy and strikes for each F&O stock above its 200 DMA, for every expiry month shown
+    today = _today_ist()
+    months = _scan_months(today)
+    big = _dma.large_caps(stock_list)
+    indices = _index_names(set(above["stock"]) if not above.empty else set(), stock_list)
+
+    def _put_strategy(stock, state_):
+        if stock not in fno:
+            return "Not in F&O — no options"
+        if state_ in (_dma.STATE_BELOW, _dma.STATE_BELOW_FALLING, _dma.STATE_FIRST_CLOSE):
+            return "Wait"
+        if stock in indices:
+            base = "Naked put"
+        elif stock in big:
+            base = "Naked put (buy-list price) or bull put spread"
+        else:
+            base = "Bull put spread"
+        return ("Far-OTM " + base[0].lower() + base[1:]) if state_ == _dma.STATE_HIGH else base
+
+    strat_map = {r["stock"]: _put_strategy(r["stock"], r["state"]) for _, r in above.iterrows()} if not above.empty else {}
+    put_strikes = _strike_columns(list(strat_map.items()), months, today, store.load_frame("_shared", "price_history"),
+                                  indices)
+
+    def _with_strikes(view: pd.DataFrame, f: pd.DataFrame) -> pd.DataFrame:
+        view = view.copy()
+        pos = list(view.columns).index("Put-ready") + 1
+        view.insert(pos, "Strategy", [strat_map.get(x, "") for x in f["stock"]])
+        for i, mth in enumerate(months):
+            view.insert(pos + 1 + i, f"Strikes · {mth:%b-%y}", [put_strikes.get((x, mth), "") for x in f["stock"]])
+        return view
+
     best = above[above["state"] == _dma.STATE_BEST].sort_values("pct_below_high", ascending=False)
     good = above[above["state"] == _dma.STATE_RECLAIM].sort_values("days_above")
     rest = above[~above["state"].isin([_dma.STATE_BEST, _dma.STATE_RECLAIM])]
@@ -810,16 +1049,16 @@ def _dma_section() -> None:
     if best.empty:
         st.caption("No stock is in this state right now.")
     else:
-        plain_table(_scan_view(best), key="tbl_dma_best", full_height=len(best) <= 25)
+        plain_table(_with_strikes(_scan_view(best), best), key="tbl_dma_best", full_height=len(best) <= 25)
     st.markdown("🔵 **Good — just back above the 200 DMA after building a base** · two closes back above it, "
                 "floor already tested; an early, confirmed trend")
     if good.empty:
         st.caption("No stock is in this state right now.")
     else:
-        plain_table(_scan_view(good), key="tbl_dma_reclaim", full_height=len(good) <= 25)
+        plain_table(_with_strikes(_scan_view(good), good), key="tbl_dma_reclaim", full_height=len(good) <= 25)
     if not rest.empty:
         with st.expander(f"Other stocks above their 200 DMA ({len(rest)}) — at highs, deep pullbacks, falling DMA"):
-            rv = _scan_view(rest)
+            rv = _with_strikes(_scan_view(rest), rest)
             rv.insert(1, "State", rest["state"].values)
             rv.insert(2, "Sell OTM puts?", rest["state"].map(lambda x: _dma.STATE_ADVICE.get(x, "")).values)
             plain_table(rv, key="tbl_dma_other_above", full_height=len(rv) <= 25)
