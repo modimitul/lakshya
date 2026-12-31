@@ -336,6 +336,7 @@ def sync(stocks: list[str], months: list[dt.date], *, stock_list: pd.DataFrame |
             table["source"] = SOURCE
             table["uploaded_at"] = now
             table["listed_expiry"] = pd.Timestamp(le)
+            table["lot"] = info["lot"]
             frames.append(table)
             ok.append(label)
     rows = sum(len(f) for f in frames)

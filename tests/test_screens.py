@@ -2303,7 +2303,10 @@ def test_v325_option_scan_editable_strike_premium_and_filters(monkeypatch):
     assert list(ed.value.columns) == [                                      # the order asked for (v3.27)
         "Month", "Stock", "Spot", "Strategy", "Strikes", "Strike", "Premium", "Bid / Ask", "Probability of profit",
         "Chance OTM",
-        "Max loss / share", "Insurance (buy)", "Breakeven", "Exit on a close", "Buy back at", "Book profit at",
+        "Max loss / share", "Insurance (buy)", "Breakeven",
+        "Monthly max % rise", "Monthly max % fall", "Support / Resistance", "Strike check",          # v3.31
+        "Reward : Risk", "Risk check", "Max profit", "Max loss", "Loss if stopped", "Expected P&L", "Lot",   # v3.31
+        "Exit on a close", "Buy back at", "Book profit at",
         "Trend", "Premium vs stock's moves", "What it means", "Edge", "Sell", "Numbers from"]
     assert list(ed.value["Month"].str[:8]) == [f"{nxt:%b-%Y}", f"{after:%b-%Y}"]    # a row per month
     v = _scan_row(ed, "REDCO", nxt)
@@ -2648,3 +2651,119 @@ def test_v330_kotak_panel_and_synced_prices_in_scan(monkeypatch):
     next(b for b in at.button if b.key == "kotak_test").click()
     at.run()
     assert any("refused the API token" in e.value for e in at.error)
+
+
+def test_v331_scan_shows_reward_risk_per_lot_and_can_hide_poor_spreads(monkeypatch):
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    import numpy as np
+    import pandas as pd
+    import streamlit as st
+
+    import core.option_scan as osc
+    from core import expiry as ex
+
+    st.cache_data.clear()
+    store = _v323_setup(monkeypatch)
+
+    def fake_scan(stock, closes, row, **kw):
+        return {"stock": stock, "state": "Pullback in an uptrend", "strategy": "Bull put spread", "side": "put",
+                "edge": osc.EDGE_STRONG, "why": "test", "spot": float(closes.iloc[-1]), "hv": 25.0, "strike": 120.0,
+                "premium": 1.2, "prob_otm": 91.0, "tau": kw["horizon"] / 252, "index": False, "dma200": 125.0,
+                "wait": False, "prob_used": 0.90, "bt_trades": 120, "bt_win_rate": 82.0, "bt_expiry_win_rate": 90.0,
+                "bt_avg_win": 0.6, "bt_avg_loss": -1.4, "bt_expectancy": 0.2, "bt_expectancy_pct_prem": 18.0}
+
+    monkeypatch.setattr(osc, "scan_stock", fake_scan)
+    today = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    nxt = ex.next_month_expiry(today)
+    strikes = np.arange(100.0, 141.0, 5.0)
+    store.save_frame("_shared", "option_chain", pd.DataFrame({
+        "stock": "REDCO", "expiry": pd.Timestamp(nxt), "strike": strikes,
+        "p_ltp": [0.10, 0.20, 0.35, 0.60, 1.05, 1.80, 3.00, 4.80, 7.20], "spot": np.nan,
+        "as_of": pd.Timestamp("2026-12-31 16:45"), "source": "Kotak Neo", "uploaded_at": pd.Timestamp("2026-12-31 16:45"),
+        "lot": 500.0}))
+    at = app("screens/scans.py")
+    next(b for b in at.button if b.key == "dma_fetch_now").click()
+    at.run()
+    at.number_input(key="os_ath_drop").set_value(0)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert [o for o in at.selectbox(key="os_prob").options] == ["75%", "80%", "85%", "90%", "95%"]   # floor 75%
+    ed = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
+    v = _scan_row(ed, "REDCO", nxt)
+    assert v["Lot"] == "500" and v["Max profit"].endswith("/ lot") and v["Max loss"].endswith("/ lot")
+    assert v["Reward : Risk"].startswith("1 : ") and ("fair" in v["Risk check"])
+    rpr = float(v["Reward : Risk"].split(":")[1])
+    # the rupee figures agree with the strikes text: net × lot and (gap − net) × lot
+    net = float(v["Strikes"].split("net ₹")[1].rstrip(")"))
+    sold = float(v["Strikes"].split(" PE")[0].replace("Sell ", "").replace(",", ""))
+    bought = float(v["Strikes"].split("Buy ")[1].split(" PE")[0].replace(",", ""))
+    assert v["Max profit"] == f"₹{net * 500:,.0f} / lot"
+    assert v["Max loss"] == f"₹{(sold - bought - net) * 500:,.0f} / lot"
+    assert abs(rpr - (sold - bought - net) / net) < 0.06
+    assert v["Loss if stopped"] == f"₹{net * 500:,.0f} / lot"          # stop at 2× premium: lose about 1× net
+    # the filter hides spreads that risk more per ₹1 than chosen
+    limit = 10 if rpr > 10 else None
+    if limit:
+        at.selectbox(key="os_max_risk").set_value(limit)
+        at.run()
+        assert not at.exception, [e.value for e in at.exception]
+        assert any("hidden: they risk more than ₹10" in c.value for c in at.caption)
+        eds = [e for e in at.get("data_editor") if "Premium" in e.value.columns]
+        assert not eds or "REDCO" not in set(eds[0].value["Stock"]) or \
+            nxt.strftime("%b-%Y") not in " ".join(eds[0].value.loc[eds[0].value["Stock"] == "REDCO", "Month"])
+
+
+def test_v331_trades_below_75pct_probability_of_profit_are_left_out(monkeypatch):
+    import streamlit as st
+
+    import core.option_scan as osc
+
+    st.cache_data.clear()
+    _v323_setup(monkeypatch)
+
+    def near_money(stock, closes, row, **kw):          # a strike right at the price: about a coin flip
+        spot = float(closes.iloc[-1])
+        return {"stock": stock, "state": "Pullback in an uptrend", "strategy": "Naked put", "side": "put",
+                "edge": osc.EDGE_STRONG, "why": "test", "spot": spot, "hv": 25.0, "strike": round(spot),
+                "premium": 3.0, "prob_otm": 50.0, "tau": kw["horizon"] / 252, "index": False, "dma200": spot * 0.9,
+                "wait": False, "prob_used": 0.90, "bt_trades": 120, "bt_win_rate": 82.0, "bt_expiry_win_rate": 90.0,
+                "bt_avg_win": 0.6, "bt_avg_loss": -1.4, "bt_expectancy": 0.2, "bt_expectancy_pct_prem": 18.0}
+
+    monkeypatch.setattr(osc, "scan_stock", near_money)
+    at = app("screens/scans.py")
+    next(b for b in at.button if b.key == "dma_fetch_now").click()
+    at.run()
+    at.number_input(key="os_ath_drop").set_value(0)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any("left out: probability of profit below 75%" in c.value for c in at.caption)
+    eds = [e for e in at.get("data_editor") if "Premium" in e.value.columns]
+    assert not eds or all(float(p.rstrip("%")) >= 75 for p in eds[0].value["Probability of profit"] if p)
+
+
+def test_v331_trades_with_almost_no_premium_are_left_out(monkeypatch):
+    import streamlit as st
+
+    import core.option_scan as osc
+
+    st.cache_data.clear()
+    _v323_setup(monkeypatch)
+
+    def far_out(stock, closes, row, **kw):             # a strike 40% away: premium rounds to nothing
+        spot = float(closes.iloc[-1])
+        return {"stock": stock, "state": "Pullback in an uptrend", "strategy": "Naked put", "side": "put",
+                "edge": osc.EDGE_STRONG, "why": "test", "spot": spot, "hv": 25.0, "strike": round(spot * 0.6),
+                "premium": 0.0, "prob_otm": 99.9, "tau": kw["horizon"] / 252, "index": False, "dma200": spot * 0.9,
+                "wait": False, "prob_used": 0.90, "bt_trades": 120, "bt_win_rate": 82.0, "bt_expiry_win_rate": 90.0,
+                "bt_avg_win": 0.6, "bt_avg_loss": -1.4, "bt_expectancy": 0.2, "bt_expectancy_pct_prem": 18.0}
+
+    monkeypatch.setattr(osc, "scan_stock", far_out)
+    at = app("screens/scans.py")
+    next(b for b in at.button if b.key == "dma_fetch_now").click()
+    at.run()
+    at.number_input(key="os_ath_drop").set_value(0)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any("nothing worth selling" in c.value for c in at.caption)

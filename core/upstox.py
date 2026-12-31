@@ -278,6 +278,8 @@ def sync(stocks: list[str], months: list[dt.date], *, stock_list: pd.DataFrame |
         table["source"] = "Upstox"
         table["uploaded_at"] = now
         table["listed_expiry"] = pd.Timestamp(le)
+        hit = m[(m["symbol"] == sym) & (pd.to_datetime(m["expiry"], errors="coerce").dt.date == le)]
+        table["lot"] = pd.to_numeric(hit["lot_size"], errors="coerce").max() if not hit.empty else float("nan")
         frames.append(table)
         ok.append(f"{stock} {month:%b}")
         if pause:

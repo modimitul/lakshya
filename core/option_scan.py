@@ -29,7 +29,7 @@ import pandas as pd
 TRADING_DAYS = 252
 RATE = 0.065                 # risk-free rate for the model (about the Indian T-bill yield)
 HV_WINDOW = 60
-Z_FOR = {0.85: 1.0364, 0.90: 1.2816, 0.95: 1.6449}
+Z_FOR = {0.75: 0.6745, 0.80: 0.8416, 0.85: 1.0364, 0.90: 1.2816, 0.95: 1.6449}
 
 
 EDGE_STRONG = "✅ Made money in past test"
@@ -158,6 +158,118 @@ def hedge_width(price: float, index: bool = False, pct: float = 0.05) -> float:
     return max(1, int(price * pct / step + 0.5)) * step
 
 
+MIN_KEEP = 0.25            # a spread must keep at least this share of the sold premium (fees, slippage)
+
+
+def fair_reward_risk(pop_pct: float) -> float:
+    """The reward : risk a fairly priced trade with this probability of profit offers at expiry:
+    (1 − p) / p. A 90% trade is fairly priced at about 1 : 9 — risking ₹9 to make ₹1."""
+    p = pd.to_numeric(pop_pct, errors="coerce") / 100.0
+    return float((1 - p) / p) if pd.notna(p) and 0 < p < 1 else float("nan")
+
+
+def best_hedge(*, spot: float, strike: float, premium: float, tau: float, kind: str, sigma: float,
+               index: bool = False, chain=None, min_keep: float = MIN_KEEP):
+    """The insurance strike for a spread that gives the best reward : risk at expiry.
+
+    Candidates are the strikes beyond the sold one, out to about 5% of the price (hedge_width): listed
+    strikes priced from the NSE prices when a chain is given, else strike-step multiples priced at `sigma`.
+    Each keeps net = premium − insurance and risks width − net; the best ratio net / (width − net) wins,
+    as long as the spread keeps at least `min_keep` of the sold premium (a hair-thin credit is eaten by
+    fees). Returns (hedge strike, hedge premium, priced_from) — ("chain" or "model") — or (nan, nan, '')."""
+    from . import chain_reader as cr
+
+    S, K, P = float(spot), float(strike), float(premium)
+    if not (S > 0 and K > 0 and P > 0 and tau > 0):
+        return float("nan"), float("nan"), ""
+    far = hedge_width(S, index)
+    step = strike_step(S, index)
+    cands = []                                         # (k2, price, source)
+    if chain is not None and len(chain):
+        ks = sorted(float(k) for k in chain["strike"].dropna().unique())
+        beyond = [k for k in ks if (K < k <= K + far + 1e-9)] if kind == "call" else \
+                 [k for k in ks if (K - far - 1e-9 <= k < K)]
+        for k2 in beyond:
+            hp = cr.premium_at(chain, k2, kind)[0]
+            if hp == hp and hp > 0:
+                cands.append((k2, float(hp), "chain"))
+    if not cands and sigma == sigma and sigma > 0:
+        n = max(1, int(round(far / step)))
+        for i in range(1, n + 1):
+            k2 = K + i * step if kind == "call" else K - i * step
+            if k2 <= 0:
+                break
+            hp = float(bs_price(S, k2, tau, sigma, kind))
+            if hp > 0:
+                cands.append((k2, round(hp, 2), "model"))
+    best, fallback = None, None
+    for k2, hp, src in cands:
+        net = P - hp
+        width = abs(K - k2)
+        if net <= 0 or width - net <= 0:
+            continue
+        rr = net / (width - net)
+        if fallback is None or abs(width - far) < abs(abs(K - fallback[0]) - far):
+            fallback = (k2, hp, src)
+        if net >= min_keep * P and (best is None or rr > best[0] + 1e-12):
+            best = (rr, k2, hp, src)
+    if best:
+        return best[1], best[2], best[3]
+    if fallback:
+        return fallback
+    return float("nan"), float("nan"), ""
+
+
+def expected_pnl(*, spot: float, strike: float, net: float, kind: str, tau: float, sigma: float,
+                 width: float | None = None, r: float = RATE) -> float:
+    """Expected profit per share if held to expiry, when the price moves the way `sigma` says
+    (lognormal). `width` caps the loss for a spread; None = no insurance."""
+    S, K = float(spot), float(strike)
+    if not (S > 0 and K > 0 and tau > 0 and sigma == sigma and sigma > 0 and net == net):
+        return float("nan")
+    z = np.linspace(-8, 8, 4001)
+    ST = S * np.exp((r - 0.5 * sigma ** 2) * tau + sigma * math.sqrt(tau) * z)
+    loss = np.maximum(ST - K, 0.0) if kind == "call" else np.maximum(K - ST, 0.0)
+    if width is not None and width == width:
+        loss = np.minimum(loss, float(width))
+    pdf = np.exp(-z ** 2 / 2) / math.sqrt(2 * math.pi)
+    return float(np.trapezoid((net - loss) * pdf, z))
+
+
+def risk_numbers(*, spot: float, strike: float, premium: float, kind: str, tau: float, hv: float, pop: float,
+                 hedge_strike=None, hedge_premium=None, stop: float = 2.0, lot=None) -> dict:
+    """What the trade can make and lose, per share and per lot (when the lot size is known).
+    reward_risk = max profit / max loss at expiry (spreads; naked = no cap); fair = what a fairly priced trade
+    with this probability of profit would offer; overpriced = the insurance costs clearly more than fair;
+    stop_loss = the loss if bought back at the stop; ev = expected profit held to expiry with the stock's own
+    volatility."""
+    out = {"net": float("nan"), "max_profit": float("nan"), "max_loss": float("nan"), "reward_risk": float("nan"),
+           "risk_per_rupee": float("nan"), "fair": fair_reward_risk(pop), "overpriced": False,
+           "stop_loss": float("nan"), "ev": float("nan"), "lot": float("nan")}
+    try:
+        K, P = float(strike), float(premium)
+    except (TypeError, ValueError):
+        return out
+    if not (K > 0 and P > 0):
+        return out
+    spread = hedge_strike is not None and hedge_premium is not None and pd.notna(hedge_strike) and pd.notna(hedge_premium)
+    net = P - float(hedge_premium) if spread else P
+    width = abs(K - float(hedge_strike)) if spread else None
+    out["net"] = round(net, 2)
+    out["max_profit"] = round(net, 2)
+    if spread and net > 0 and width - net > 0:
+        out["max_loss"] = round(width - net, 2)
+        out["reward_risk"] = net / (width - net)
+        out["risk_per_rupee"] = (width - net) / net
+        f = out["fair"]
+        out["overpriced"] = bool(f == f and out["reward_risk"] < 0.7 * f)
+    out["stop_loss"] = round(max(stop - 1.0, 0.0) * net, 2) if net > 0 else float("nan")
+    out["ev"] = expected_pnl(spot=spot, strike=K, net=net, kind=kind, tau=tau, sigma=hv, width=width)
+    lot_v = pd.to_numeric(lot, errors="coerce")
+    out["lot"] = float(lot_v) if pd.notna(lot_v) and lot_v > 0 else float("nan")
+    return out
+
+
 def quote_metrics(*, spot: float, strike: float, premium: float, tau: float, hv: float, kind: str,
                   strategy: str, index: bool = False, stop: float = 2.0, decay: float = 0.5,
                   dma200=None, hedge_strike=None, hedge_premium=None) -> dict:
@@ -196,11 +308,9 @@ def quote_metrics(*, spot: float, strike: float, premium: float, tau: float, hv:
     if "spread" in str(strategy).lower():
         if hedge_strike is not None and pd.notna(hedge_strike) and hedge_premium is not None and pd.notna(hedge_premium):
             k2, hp = float(hedge_strike), float(hedge_premium)      # real prices for the insurance leg
-        else:
-            w0 = hedge_width(S, index)
-            k2 = K - w0 if kind == "put" else K + w0
-            hp = float(bs_price(S, k2, tau, sig, kind)) if k2 > 0 else float("nan")
-        if k2 > 0 and hp == hp:
+        else:                                                   # model: the best reward : risk strike
+            k2, hp, _src = best_hedge(spot=S, strike=K, premium=P, tau=tau, kind=kind, sigma=sig, index=index)
+        if k2 == k2 and k2 > 0 and hp == hp:
             w = abs(K - k2)
             net = P - hp
             out.update(hedge_strike=k2, hedge_premium=round(hp, 2), net_credit=round(net, 2),
@@ -319,12 +429,18 @@ def current_setup(closes: pd.Series, kind: str, prob: float, horizon: int, index
 
 def scan_stock(stock: str, closes: pd.Series, row: dict, *, large_cap: bool, index: bool, prob: float = 0.90,
                horizon: int = 20, decay: float = 0.5, stop: float = 2.0, iv_premium: float = 0.10,
-               today=None, expiry=None) -> dict:
+               today=None, expiry=None, sr: dict | None = None, usual: dict | None = None,
+               monthly: dict | None = None) -> dict:
     """Recommendation for one F&O underlying. `row` is its market_dma row (state, 200 DMA, results).
-    `expiry` (a date) is the contract month being sold; results on or before it mean "wait"."""
+    `expiry` (a date) is the contract month being sold; results on or before it mean "wait".
+    `sr` = support_resistance(), `usual` = horizon_moves() for the sessions to expiry, `monthly` =
+    monthly_moves() (core.levels). With them: puts are sold below support and calls above resistance, beyond
+    the usual move by expiry; a stock with no clear trend is still traded when it sits at a support (puts) or
+    a resistance (calls)."""
     import datetime as _dt
 
     from . import dma as _dma
+    from . import levels as _lv
 
     today = today or _dt.date.today()
     state = str(row.get("state") or "")
@@ -333,32 +449,68 @@ def scan_stock(stock: str, closes: pd.Series, row: dict, *, large_cap: bool, ind
     days_to_results = (nr.date() - today).days if pd.notna(nr) and not index else None   # indices: no results
     res = {"stock": stock, "state": state, "strategy": "Skip", "side": "", "edge": "", "why": ""}
 
+    sr = sr or {}
+    spot_now = float(pd.to_numeric(pd.Series(closes), errors="coerce").dropna().iloc[-1]) if len(closes) else float("nan")
+    at, lvl = _lv.near_level(spot_now, sr) if sr and spot_now == spot_now else ("", None)
+    entry = "trend"
     if state in (_dma.STATE_BEST, _dma.STATE_RECLAIM, _dma.STATE_DEEP, _dma.STATE_HIGH):
         side = "put"
     elif state == _dma.STATE_BELOW_FALLING:
         side = "call"
+    elif at == "support":
+        side, entry = "put", "support"
+    elif at == "resistance":
+        side, entry = "call", "resistance"
     else:
-        res["why"] = "No clear trend (" + (state or "no data").lower() + ") — no side has the odds"
+        res["why"] = ("No clear trend (" + (state or "no data").lower() + ") and not at a support or resistance — "
+                      "no side has the odds")
         return res
     use_prob = 0.95 if state == _dma.STATE_HIGH and prob < 0.95 else prob     # at highs: far OTM only
     setup = current_setup(closes, side, use_prob, horizon, index, iv_premium)
     if not setup:
         res["why"] = "Not enough price history"
         return res
-    bt = backtest(closes, side, use_prob, horizon, decay, stop, iv_premium=iv_premium)
+    # the strike: at least the probability strike, beyond the usual move by expiry, past a support / resistance
+    usual = usual or {}
+    S0, sig = setup["spot"], setup["hv"] / 100.0
+    frac = usual.get("avg_fall" if side == "put" else "avg_rise", float("nan"))
+    usual_px = S0 * (1 - frac) if side == "put" else S0 * (1 + frac)
+    k_new, note = _lv.place_strike(setup["strike"], side, S0, sr, usual_px, step=strike_step(S0, index))
+    if k_new == k_new and k_new != setup["strike"] and k_new > 0:
+        tau0 = horizon / TRADING_DAYS
+        setup["strike"] = k_new
+        setup["premium"] = round(float(bs_price(S0, k_new, tau0, sig * (1 + iv_premium), side)), 2)
+        setup["prob_otm"] = round(prob_beyond(S0, k_new, tau0, sig, side) * 100, 1)
+    bt = backtest(closes, side, use_prob, horizon, decay, stop, trend_filter=(entry == "trend"),
+                  iv_premium=iv_premium)
     res.update({"side": side, **setup, **{f"bt_{k}": v for k, v in bt.items()}, "prob_used": use_prob,
-                "tau": horizon / TRADING_DAYS, "index": bool(index), "dma200": dma200})
+                "tau": horizon / TRADING_DAYS, "index": bool(index), "dma200": dma200, "entry": entry,
+                "support": sr.get("support", float("nan")), "support_touches": sr.get("support_touches", 0),
+                "resistance": sr.get("resistance", float("nan")),
+                "resistance_touches": sr.get("resistance_touches", 0),
+                "levels_below": [round(g["level"], 2) for g in (sr.get("supports") or [])][:8],
+                "levels_below_n": [g["touches"] for g in (sr.get("supports") or [])][:8],
+                "levels_above": [round(g["level"], 2) for g in (sr.get("resistances") or [])][:8],
+                "levels_above_n": [g["touches"] for g in (sr.get("resistances") or [])][:8],
+                "usual_rise": usual.get("avg_rise", float("nan")), "usual_fall": usual.get("avg_fall", float("nan")),
+                "month_rise": (monthly or {}).get("avg_rise", float("nan")),
+                "month_fall": (monthly or {}).get("avg_fall", float("nan")),
+                "month_rises": list((monthly or {}).get("rises", [])), "month_falls": list((monthly or {}).get("falls", []))})
 
     if side == "put":
         strategy = ("Naked put" if index else
                     "Naked put (buy-list price) or bull put spread" if large_cap else "Bull put spread")
         if state == _dma.STATE_HIGH:
             strategy = "Far-OTM " + strategy[0].lower() + strategy[1:]
+        if entry == "support":
+            strategy = ("Naked put" if index else "Bull put spread") + " at support"
         spot_stop = max(float(dma200) if pd.notna(dma200) else 0.0, setup["strike"])
         stop_txt = f"close below ₹{spot_stop:,.0f}" + (" (200 DMA)" if pd.notna(dma200) and dma200 >= setup["strike"]
                                                        else " (your strike)")
     else:
         strategy = "Naked call (far OTM, outside event weeks)" if index else "Bear call spread"
+        if entry == "resistance":
+            strategy = "Naked call at resistance (far OTM)" if index else "Bear call spread at resistance"
         spot_stop = min(float(dma200) if pd.notna(dma200) else float("inf"), setup["strike"])
         stop_txt = f"close above ₹{spot_stop:,.0f}" + (" (200 DMA)" if pd.notna(dma200) and dma200 <= setup["strike"]
                                                        else " (your strike)")
@@ -388,6 +540,10 @@ def scan_stock(stock: str, closes: pd.Series, row: dict, *, large_cap: bool, ind
                       f"to expiry); avg win ₹{bt['avg_win']:,.2f} vs avg loss "
                       f"₹{abs(bt['avg_loss']):,.2f} per share; expectancy ₹{exp_:,.2f} "
                       f"({bt['expectancy_pct_prem']:.0f}% of premium)")
+    if entry != "trend" and lvl is not None and res["strategy"] != "Skip":
+        where = "above support" if entry == "support" else "below resistance"
+        res["why"] = (f"No clear trend, but the price is {abs(spot_now / lvl['level'] - 1) * 100:.1f}% {where} "
+                      f"₹{lvl['level']:,.0f} (formed by {lvl['touches']} swings); " + res["why"])
     res["wait"] = False
     if calendar_clash and res["strategy"] != "Skip":
         res["wait"] = True

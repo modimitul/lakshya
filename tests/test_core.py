@@ -1478,8 +1478,12 @@ def test_v325_implied_vol_probabilities_and_spreads():
     sp = quote_metrics(spot=S, strike=1080.0, premium=6.0, tau=tau, hv=0.22, kind="call",
                        strategy="Bear call spread", dma200=1050)
     w = hedge_width(S)
-    assert w == 60.0 and sp["hedge_strike"] == 1140.0                    # 5% of 1,000 in 20-point steps
-    assert 0 < sp["net_credit"] < 6.0 and abs(sp["max_loss"] - (w - sp["net_credit"])) < 0.02
+    assert w == 60.0                                                     # candidates go out to 5% of 1,000
+    # v3.31: the insurance is the candidate (1100 / 1120 / 1140) with the best reward : risk that keeps at
+    # least a quarter of the premium — no longer always the farthest one
+    assert sp["hedge_strike"] == 1100.0
+    gap = sp["hedge_strike"] - 1080.0
+    assert 6.0 * 0.25 <= sp["net_credit"] < 6.0 and abs(sp["max_loss"] - (gap - sp["net_credit"])) < 0.02
     assert sp["spot_stop"] == 1050 and sp["breakeven"] == 1086.0
     naked = quote_metrics(spot=S, strike=K, premium=3.0, tau=tau, hv=0.25, kind="put", strategy="Naked put")
     assert naked["hedge_strike"] != naked["hedge_strike"]                  # no insurance leg for naked
@@ -2136,3 +2140,123 @@ def test_v330_kotak_sync_stops_early_when_kotak_is_unreachable(tmp_path, monkeyp
     with pytest.raises(kotak.KotakError, match="stopped after 3 stocks"):
         kotak.sync([f"S{i}" for i in range(50)], [dt.date(2027, 1, 25)], http=Down())
     assert len(tries) == 3 * kotak.RETRIES                       # 3 stocks x retries, not 50 stocks
+
+
+# ------------------------------------------------------------- v3.31 reward : risk --
+def test_v331_reward_risk_of_the_astral_bear_call_spread_and_a_better_insurance_strike():
+    from core.option_scan import best_hedge, expected_pnl, fair_reward_risk, quote_metrics, risk_numbers
+
+    assert abs(fair_reward_risk(90) - 1 / 9) < 1e-9 and fair_reward_risk(None) != fair_reward_risk(None)
+    S, tau = 1105.0, 17 / 252
+    # the trade from Sensibull: sell 1240 CE ₹4.10, buy 1300 CE ₹2.05, lot 425
+    mx = quote_metrics(spot=S, strike=1240, premium=4.10, tau=tau, hv=0.28, kind="call", strategy="Bear call spread",
+                       hedge_strike=1300, hedge_premium=2.05)
+    assert 90 < mx["pop"] < 93                                                  # Sensibull: 91%
+    rk = risk_numbers(spot=S, strike=1240, premium=4.10, kind="call", tau=tau, hv=0.28, pop=mx["pop"],
+                      hedge_strike=1300, hedge_premium=2.05, stop=2.0, lot=425)
+    assert round(rk["max_profit"] * rk["lot"]) == 871 and round(rk["max_loss"] * rk["lot"]) == 24629   # as Sensibull
+    assert abs(rk["reward_risk"] - 0.0354) < 0.001 and abs(rk["risk_per_rupee"] - 28.3) < 0.1
+    assert rk["overpriced"]                                  # fair for ~91% is about 1 : 10, this is 1 : 28
+    assert rk["stop_loss"] == 2.05                           # bought back at 2× the net premium
+    # a chain where nearer insurance is offered: the best reward : risk that keeps >= 25% of the premium wins
+    chain = pd.DataFrame({"strike": [1240.0, 1250, 1260, 1270, 1280, 1290, 1300, 1320],
+                          "c_ltp": [4.10, 3.60, 3.05, 2.70, 2.45, 2.25, 2.05, 1.60]})
+    for c in ("c_iv", "c_bid", "c_ask", "p_ltp", "p_iv", "p_bid", "p_ask"):
+        chain[c] = float("nan")
+    k2, p2, src = best_hedge(spot=S, strike=1240, premium=4.10, tau=tau, kind="call", sigma=0.32, chain=chain)
+    assert (k2, p2, src) == (1260.0, 3.05, "chain")   # 1250 keeps only 12%; 1320 is beyond the 5% limit
+    better = risk_numbers(spot=S, strike=1240, premium=4.10, kind="call", tau=tau, hv=0.28, pop=mx["pop"],
+                          hedge_strike=k2, hedge_premium=p2, lot=425)
+    assert better["risk_per_rupee"] < 19 and round(better["max_loss"] * 425) == 8054
+    # without a chain the model is used, at the sold option's volatility
+    k3, p3, src3 = best_hedge(spot=S, strike=1240, premium=4.10, tau=tau, kind="call", sigma=0.32)
+    assert src3 == "model" and 1240 < k3 <= 1300
+    # expected result held to expiry: about nil at the market's own volatility, positive when the stock moves less
+    iv = 0.32
+    fair_ev = expected_pnl(spot=S, strike=1240, net=4.10, kind="call", tau=tau, sigma=iv)
+    calm_ev = expected_pnl(spot=S, strike=1240, net=4.10, kind="call", tau=tau, sigma=0.22)
+    assert abs(fair_ev) < 0.5 and calm_ev > 1.0
+    naked = risk_numbers(spot=S, strike=1240, premium=4.10, kind="call", tau=tau, hv=0.28, pop=91)
+    assert naked["max_loss"] != naked["max_loss"] and not naked["overpriced"]           # no cap: no ratio
+
+
+# ------------------------------------------------- v3.31 support / resistance and monthly range --
+def _range_ohlc(days=500, lo=100.0, hi=120.0, period=40):
+    """A stock swinging between ~lo and ~hi every `period` sessions (clear support and resistance)."""
+    import numpy as np
+
+    dates = pd.bdate_range("2025-01-01", periods=days)
+    mid, amp = (lo + hi) / 2, (hi - lo) / 2
+    close = mid + amp * np.sin(np.arange(days) * 2 * np.pi / period)
+    return pd.DataFrame({"date": dates, "open": close, "high": close * 1.005, "low": close * 0.995, "close": close})
+
+
+def test_v331_monthly_moves_and_range_by_expiry():
+    import numpy as np
+
+    from core import levels as lv
+
+    # every month: previous close 100, high 108, low 95 -> rise 8%, fall 5%
+    rows = []
+    for m in pd.period_range("2024-01", "2025-12", freq="M"):
+        days = pd.bdate_range(m.start_time, m.end_time)
+        for i, d in enumerate(days):
+            hi = 108.0 if i == 5 else 101.0
+            lo = 95.0 if i == 10 else 99.0
+            rows.append({"date": d, "open": 100.0, "high": hi, "low": lo, "close": 100.0})
+    o = pd.DataFrame(rows)
+    m = lv.monthly_moves(o)
+    assert m["n"] == 23 and abs(m["avg_rise"] - 0.08) < 1e-9 and abs(m["avg_fall"] - 0.05) < 1e-9
+    assert lv.months_beyond(m, 100.0, 93.0, "put") == (0, 23)          # no month fell 7%
+    assert lv.months_beyond(m, 100.0, 106.0, "call") == (23, 23)       # every month rose 6%
+    h = lv.horizon_moves(o, 21)
+    assert 0.07 < h["avg_rise"] <= 0.08 and 0.04 < h["avg_fall"] <= 0.05
+    assert lv.horizon_moves(o, 60)["avg_rise"] >= h["avg_rise"]       # longer window, at least as far
+    assert np.isnan(lv.monthly_moves(o.head(20))["avg_rise"])
+
+
+def test_v331_support_resistance_and_strike_placement():
+    from core import levels as lv
+
+    o = _range_ohlc()
+    o = o.iloc[:-30]                                   # end near the bottom of the range
+    spot = float(o["close"].iloc[-1])
+    sr = lv.support_resistance(o, spot)
+    assert abs(sr["resistance"] - 120.6) < 1.0 and sr["resistance_touches"] >= 5
+    assert sr["support"] < spot and abs(sr["support"] - 99.5) < 1.5 and sr["support_touches"] >= 5
+    at, g = lv.near_level(spot, sr)
+    assert at == "support" and abs(g["level"] - sr["support"]) < 0.01
+    # a put strike just above support is pushed below it; one already below stays
+    k, note = lv.place_strike(101.0, "put", spot, sr, float("nan"), step=1.0)
+    assert k < sr["support"] and note["guard"] == sr["support"] and note["guard_touches"] >= 5
+    k2, _ = lv.place_strike(95.0, "put", spot, sr, float("nan"), step=1.0)
+    assert k2 == 95.0
+    # the usual fall by expiry pushes the strike out too
+    k3, note3 = lv.place_strike(103.0, "put", 104.0, {"supports": [], "resistances": []}, 97.4, step=1.0)
+    assert k3 == 97.0 and note3["beyond_usual"]
+    # calls: above resistance, on listed strikes only
+    kc, notec = lv.place_strike(118.0, "call", spot, sr, 117.0, strikes=[115.0, 117.5, 120.0, 122.5, 125.0])
+    assert kc == 122.5 and notec["guard"] == sr["resistance"]
+
+
+def test_v331_no_trend_stock_at_support_gets_a_put_spread_below_it():
+    from core import dma as _dma
+    from core import levels as lv
+    from core.option_scan import scan_stock
+
+    o = _range_ohlc().iloc[:-30]                       # near the bottom of the range
+    closes = o.set_index("date")["close"]
+    spot = float(closes.iloc[-1])
+    sr = lv.support_resistance(o, spot)
+    row = {"state": "Below a rising 200 DMA", "dma200": spot * 1.02, "next_results": None}
+    assert row["state"] not in (_dma.STATE_BEST, _dma.STATE_RECLAIM, _dma.STATE_DEEP, _dma.STATE_HIGH,
+                                _dma.STATE_BELOW_FALLING)
+    plain = scan_stock("RANGE", closes, row, large_cap=False, index=False, horizon=20)
+    assert plain["strategy"] == "Skip" and "not at a support or resistance" in plain["why"]
+    res = scan_stock("RANGE", closes, row, large_cap=False, index=False, horizon=20, sr=sr,
+                     usual=lv.horizon_moves(o, 20), monthly=lv.monthly_moves(o))
+    assert res["side"] == "put" and res["entry"] == "support"
+    assert res["strike"] < sr["support"]                                  # sold below the support
+    if res["strategy"] != "Skip":
+        assert res["strategy"] == "Bull put spread at support" and "above support" in res["why"]
+    assert res["month_rise"] > 0 and res["month_fall"] > 0 and len(res["month_falls"]) >= 6

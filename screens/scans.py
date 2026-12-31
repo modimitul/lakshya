@@ -6,6 +6,7 @@ and tickers. Candle and high/low scans cover the Large caps (per Stocks Manageme
 owner's portfolio; the put-selling scan covers F&O stocks.
 """
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -42,6 +43,7 @@ def _run_option_scan(stamp: str, history: pd.DataFrame, market: pd.DataFrame, na
     import datetime as _dt
 
     from core import dma as _dma
+    from core import levels as _lv
     from core.option_scan import scan_stock
 
     mk = market.set_index("stock")
@@ -50,10 +52,25 @@ def _run_option_scan(stamp: str, history: pd.DataFrame, market: pd.DataFrame, na
         closes = _dma.closes_for(history, stk)
         if closes.empty or stk not in mk.index:
             continue
+        ohlc = _lv.ohlc_for(history, stk)
+        spot = float(closes.iloc[-1])
         rows.append(scan_stock(stk, closes, mk.loc[stk].to_dict(), large_cap=stk in large, index=stk in indices,
                                prob=prob, horizon=horizon, decay=decay, stop=stop, iv_premium=ivp,
-                               today=_dt.date.fromisoformat(today_iso), expiry=_dt.date.fromisoformat(expiry_iso)))
+                               today=_dt.date.fromisoformat(today_iso), expiry=_dt.date.fromisoformat(expiry_iso),
+                               sr=_lv.support_resistance(ohlc, spot), usual=_lv.horizon_moves(ohlc, horizon),
+                               monthly=_lv.monthly_moves(ohlc)))
     return pd.DataFrame(rows)
+
+
+def _sr_of(r) -> dict:
+    """Support / resistance levels carried on a scan row, in the shape core.levels uses."""
+    def lst(k):
+        v = r.get(k)
+        return list(v) if isinstance(v, (list, tuple, np.ndarray)) else []
+
+    sup = [{"level": float(a), "touches": int(b)} for a, b in zip(lst("levels_below"), lst("levels_below_n"))]
+    res = [{"level": float(a), "touches": int(b)} for a, b in zip(lst("levels_above"), lst("levels_above_n"))]
+    return {"supports": sup, "resistances": res}
 
 
 def _load_quotes() -> pd.DataFrame:
@@ -172,6 +189,8 @@ def _scan_months(today) -> list:
 
 CHAIN_FRAME = "option_chain"
 CHAIN_META = ["stock", "expiry", "spot", "as_of", "source", "uploaded_at"]
+MIN_POP = 75.0      # never suggest a trade whose probability of profit is lower (per the person's rule)
+MIN_PREMIUM = 0.10  # a premium below this is not worth selling
 
 
 def _load_chains() -> pd.DataFrame:
@@ -180,7 +199,7 @@ def _load_chains() -> pd.DataFrame:
     c = store.load_frame("_shared", CHAIN_FRAME)
     cols = CHAIN_META + CHAIN_COLUMNS
     if c is None or c.empty:
-        return pd.DataFrame({k: pd.Series(dtype="object") for k in cols})
+        return pd.DataFrame({k: pd.Series(dtype="object") for k in cols + ["lot"]})
     c = c.copy()
     for k in cols:
         if k not in c.columns:
@@ -189,7 +208,9 @@ def _load_chains() -> pd.DataFrame:
     c["expiry"] = pd.to_datetime(c["expiry"], errors="coerce").dt.date
     for k in CHAIN_COLUMNS + ["spot"]:
         c[k] = pd.to_numeric(c[k], errors="coerce")
-    return c[cols]
+    # lot size: saved by the broker syncs (v3.31); blank for screenshots / CSVs
+    c["lot"] = pd.to_numeric(c["lot"], errors="coerce") if "lot" in c.columns else float("nan")
+    return c[cols + ["lot"]]
 
 
 def save_chain(table: pd.DataFrame, stock: str, expiry, spot, as_of, source: str, today) -> int:
@@ -469,7 +490,9 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
     from core import expiry as _exp
     from core import chain_reader as cr
     from core import legs as _legs
-    from core.option_scan import EDGE_HELP, STRATEGY_MEANING, bs_price, hedge_width, quote_metrics, strategy_short
+    from core import levels as _lv
+    from core.option_scan import (EDGE_HELP, STRATEGY_MEANING, best_hedge, bs_price, implied_vol, quote_metrics,
+                                  risk_numbers, strategy_short)
 
     st.markdown("#### Option-selling scan — probability strikes, backtested on each stock")
     st.caption("For each F&O stock: the side comes from the trend (puts above a non-falling 200 DMA, calls below a "
@@ -488,8 +511,12 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
     today = _today_ist()
     exps = _month_choices(today)
     c2, c1, c3, c4, c5 = st.columns([2, 1, 1, 1, 1])
-    prob = c1.selectbox("Chance of expiring worthless", [0.85, 0.90, 0.95], index=1, key="os_prob",
-                        format_func=lambda v: f"{int(v * 100)}%")
+    prob = c1.selectbox("Chance of expiring worthless", [0.75, 0.80, 0.85, 0.90, 0.95], index=3, key="os_prob",
+                        format_func=lambda v: f"{int(v * 100)}%",
+                        help="Higher = further from the price and wins more often, but each win is small next to "
+                             "the loss when it fails. A fairly priced 90% trade risks about ₹9 to make ₹1; 80% about "
+                             "₹4; 75% about ₹3. Trades with a probability of profit below "
+                             f"{MIN_POP:.0f}% are never suggested.")
     picked = c2.multiselect("Expiry months", [e.isoformat() for e in exps],
                             default=[e.isoformat() for e in _default_months(today)], key="os_expiries",
                             format_func=lambda v: _exp.label(_dt.date.fromisoformat(v), today),
@@ -510,12 +537,17 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                           help="Used for the model premiums and the past test. Option sellers are paid because "
                                "implied volatility usually sits above realised volatility; 0% prices options at "
                                "historical volatility (no edge by construction).") / 100.0
-    f1, f2, _f3 = st.columns([2, 1, 2])
+    f1, f2, f3 = st.columns([2, 1, 2])
     ath_drop = f1.number_input("Only stocks at least this far below their lifetime high (%)", 0, 80, 20, 5,
                                key="os_ath_drop", help="0 turns the filter off. Stocks near their lifetime high "
                                                        "are left out (shown under Skipped).")
     ath_idx = f2.checkbox("Apply to indices too", value=False, key="os_ath_idx",
                           help="Indices usually trade near their highs, so by default they are not filtered.")
+    max_risk = f3.selectbox("Hide spreads that risk more than", [0, 10, 15, 20, 30], index=0, key="os_max_risk",
+                            format_func=lambda v: "Show all" if not v else f"₹{v} to make ₹1",
+                            help="Reward : risk at expiry (max profit ÷ max loss) for spreads. High-probability "
+                                 "trades always risk a lot per ₹1 — fairly priced, a 90% trade risks about ₹9. "
+                                 "Naked trades have no cap and are not affected (their stop limits the loss).")
 
     names = sorted(x for x in fno if x in set(history["stock"]))
     if not names:
@@ -590,8 +622,17 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                 .groupby("stock")["_k"].max().sort_values(ascending=False))
         trade["_rank"] = trade["stock"].map({k: i for i, k in enumerate(rank.index)})
         trade = trade.sort_values(["_rank", "expiry"]).reset_index(drop=True)
-        rows, meta_rows = [], []
-        for _, r in trade.iterrows():
+        rows, meta_rows, kept, hidden, below_floor, too_small = [], [], [], 0, 0, 0
+
+        def _money(v_share, lot_v, signed=False):
+            if not (v_share == v_share):
+                return ""
+            sign = ("+" if v_share >= 0 else "−") if signed else ""
+            if lot_v == lot_v:
+                return f"{sign}₹{abs(v_share) * lot_v:,.0f} / lot"
+            return f"{sign}₹{abs(v_share):,.2f} / share"
+
+        for _i, r in trade.iterrows():
             side = r["side"]
             expiry = r["expiry"]
             month_txt = f"{expiry:%b-%Y} ({expiry:%d-%b})"
@@ -608,10 +649,17 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
             as_of = pd.to_datetime(ch["as_of"], errors="coerce").max() if ctab is not None else pd.NaT
             # strike: yours > the listed strike that meets the target on real prices > the model's
             auto_strike, strike_src = float(r["strike"]), "model"
+            sr_r = _sr_of(r)
+            u_frac = pd.to_numeric(r.get("usual_fall" if side == "put" else "usual_rise"), errors="coerce")
             if ctab is not None:
                 pk = cr.pick_strike(ctab, side, spot, tau, float(r.get("prob_used", prob)))
                 if pk:
-                    auto_strike, strike_src = float(pk[0]), "chain"
+                    # beyond the usual move by expiry and past a support / resistance, on listed strikes with prices
+                    priced = [k for k in ctab["strike"] if cr.premium_at(ctab, k, side)[0] > 0]
+                    u_px = spot * (1 - u_frac) if side == "put" else spot * (1 + u_frac)
+                    k_pl, _note = _lv.place_strike(float(pk[0]), side, spot, sr_r,
+                                                   float(u_px) if pd.notna(u_px) else float("nan"), strikes=priced)
+                    auto_strike, strike_src = (float(k_pl) if k_pl == k_pl else float(pk[0])), "chain"
             if q is not None and pd.notna(q["strike"]):
                 strike, strike_src = float(q["strike"]), "you"
             else:
@@ -629,11 +677,13 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
             else:
                 prem, prem_src = round(float(bs_price(spot, strike, tau, hv * (1 + ivp), side)), 2), "model"
             h_k = h_p = None
-            if ctab is not None and "spread" in str(r["strategy"]).lower():
-                w0 = hedge_width(spot, bool(r.get("index", False)))
-                h_k = cr.nearest_listed(ctab, strike - w0 if side == "put" else strike + w0, side, strike)
-                h_p = cr.premium_at(ctab, h_k, side)[0] if h_k == h_k else None
-                if h_p is not None and not (h_p == h_p and h_p > 0):
+            if "spread" in str(r["strategy"]).lower():
+                # insurance: the strike (real price when loaded) giving the best reward : risk
+                sig0 = implied_vol(spot, strike, tau, prem, side)
+                sig0 = sig0 if sig0 == sig0 else hv * (1 + ivp)
+                h_k, h_p, _hs = best_hedge(spot=spot, strike=strike, premium=prem, tau=tau, kind=side, sigma=sig0,
+                                           index=bool(r.get("index", False)), chain=ctab)
+                if not (h_k == h_k and h_p == h_p):
                     h_k = h_p = None
             mx = quote_metrics(spot=spot, strike=strike, premium=prem, tau=tau, hv=hv, kind=side,
                                strategy=r["strategy"], index=bool(r.get("index", False)), stop=stop, decay=decay,
@@ -667,11 +717,73 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                          f"({mx['stop_reason']})") if pd.notna(mx["spot_stop"]) else "")
             strikes_txt = _legs.text_for(_legs.kind_of(r["strategy"]), strike, prem, mx["hedge_strike"],
                                          mx["hedge_premium"], side)
+            m_rise = pd.to_numeric(r.get("month_rise"), errors="coerce")
+            m_fall = pd.to_numeric(r.get("month_fall"), errors="coerce")
+            u_px = spot * (1 - u_frac) if side == "put" else spot * (1 + u_frac)
+            _k, note = _lv.place_strike(strike, side, spot, sr_r, float("nan"), strikes=[strike])
+            beyond_usual = pd.notna(u_px) and (strike <= u_px if side == "put" else strike >= u_px)
+            mb, mn = _lv.months_beyond({"rises": r.get("month_rises") or [], "falls": r.get("month_falls") or []},
+                                       spot, strike, side)
+            lvl_word = "support" if side == "put" else "resistance"
+            parts = []
+            if note.get("guard") == note.get("guard"):
+                parts.append(f"{'below' if side == 'put' else 'above'} {lvl_word} ₹{note['guard']:,.0f} "
+                             f"({note['guard_touches']}×)")
+            else:
+                parts.append(f"no {lvl_word} between the price and the strike")
+            if pd.notna(u_px):
+                parts.append(("beyond" if beyond_usual else "inside")
+                             + f" the usual {'fall' if side == 'put' else 'rise'} by {expiry:%d-%b} (₹{u_px:,.0f})")
+            if mn:
+                parts.append(f"{mb} of {mn} months {'fell' if side == 'put' else 'rose'} this far")
+            good = note.get("guard") == note.get("guard") and beyond_usual
+            strike_check = ("✅ " if good else "⚠️ ") + " · ".join(parts)
+            sup, res_ = pd.to_numeric(r.get("support"), errors="coerce"), pd.to_numeric(r.get("resistance"), errors="coerce")
+            sr_txt = " · ".join(x for x in (
+                f"Support ₹{sup:,.0f} ({int(r.get('support_touches') or 0)}×)" if pd.notna(sup) else "",
+                f"Resistance ₹{res_:,.0f} ({int(r.get('resistance_touches') or 0)}×)" if pd.notna(res_) else "") if x) or "—"
+            lot = (pd.to_numeric(ch["lot"], errors="coerce").dropna().iloc[0]
+                   if ctab is not None and "lot" in ch.columns and pd.to_numeric(ch["lot"], errors="coerce").notna().any()
+                   else None)
+            rk = risk_numbers(spot=spot, strike=strike, premium=prem, kind=side, tau=tau, hv=hv, pop=mx["pop"],
+                              hedge_strike=mx["hedge_strike"] if pd.notna(mx["hedge_strike"]) else None,
+                              hedge_premium=mx["hedge_premium"] if pd.notna(mx["hedge_premium"]) else None,
+                              stop=stop, lot=lot)
+            low_pop = pd.notna(mx["pop"]) and mx["pop"] < MIN_POP
+            if low_pop and strike_src != "you":
+                below_floor += 1
+                continue
+            if not (prem >= MIN_PREMIUM) and prem_src != "you" and strike_src != "you":
+                too_small += 1                               # pushed so far out that nothing is left to sell
+                continue
+            if max_risk and rk["risk_per_rupee"] == rk["risk_per_rupee"] and rk["risk_per_rupee"] > max_risk:
+                hidden += 1
+                continue
+            kept.append(_i)
+            if low_pop:
+                risk_txt = f"⚠️ Probability of profit below {MIN_POP:.0f}% — your strike is too close"
+            elif rk["risk_per_rupee"] == rk["risk_per_rupee"] and rk["fair"] == rk["fair"]:
+                risk_txt = (("⚠️ Insurance costs too much — " if rk["overpriced"] else "✅ About fair — ")
+                            + f"fair for a {_p(mx['pop'], 0)} chance is 1 : {1 / rk['fair']:,.1f}")
+            else:
+                risk_txt = "Naked — one bad move can cost many wins; keep to the stop"
             rows.append({          # default order (the ⚙ Columns button can change it per login)
                 "Month": month_txt, "Stock": r["stock"], "Spot": _m(spot), "Strategy": r["strategy"],
                 "Strikes": strikes_txt, "Strike": strike, "Premium": prem, "Bid / Ask": ba_txt,
                 "Probability of profit": _p(mx["pop"]), "Chance OTM": _p(mx["chance_otm"]),
-                "Max loss / share": maxloss, "Insurance (buy)": hedge, "Breakeven": _m(mx["breakeven"]),
+                "Max loss / share": maxloss,
+                "Insurance (buy)": hedge, "Breakeven": _m(mx["breakeven"]),
+                "Monthly max % rise": (f"+{m_rise * 100:.1f}% → ₹{spot * (1 + m_rise):,.0f}" if pd.notna(m_rise) else "—"),
+                "Monthly max % fall": (f"−{m_fall * 100:.1f}% → ₹{spot * (1 - m_fall):,.0f}" if pd.notna(m_fall) else "—"),
+                "Support / Resistance": sr_txt, "Strike check": strike_check,
+                "Reward : Risk": (f"1 : {rk['risk_per_rupee']:,.1f}" if rk["risk_per_rupee"] == rk["risk_per_rupee"]
+                                  else "No cap — the stop limits the loss"),
+                "Risk check": risk_txt,
+                "Max profit": _money(rk["max_profit"], rk["lot"]),
+                "Max loss": _money(rk["max_loss"], rk["lot"]) if rk["max_loss"] == rk["max_loss"] else "No cap",
+                "Loss if stopped": _money(rk["stop_loss"], rk["lot"]),
+                "Expected P&L": _money(rk["ev"], rk["lot"], signed=True),
+                "Lot": f"{rk['lot']:,.0f}" if rk["lot"] == rk["lot"] else "—",
                 "Exit on a close": exit_txt,
                 "Buy back at": f"₹{mx['premium_stop']:,.2f} ({stop:g}× premium)" if pd.notna(mx["premium_stop"]) else "",
                 "Book profit at": _m(mx["target"]), "Trend": r["state"],
@@ -682,6 +794,19 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
             meta_rows.append({"stock": r["stock"], "side": side, "expiry": expiry.isoformat(), "strike": strike,
                               "premium": prem, "src": "you" if prem_src == "you" else "model",
                               "model_strike": auto_strike})
+        trade = trade.loc[kept].reset_index(drop=True)
+        if below_floor:
+            st.caption(f"{below_floor} trade(s) left out: probability of profit below {MIN_POP:.0f}% at the real "
+                       "prices.")
+        if too_small:
+            st.caption(f"{too_small} trade(s) left out: beyond the support / resistance and the usual monthly move "
+                       f"the premium is under ₹{MIN_PREMIUM:.2f} — nothing worth selling.")
+        if hidden:
+            st.caption(f"{hidden} spread(s) hidden: they risk more than ₹{max_risk} to make ₹1 (change **Hide "
+                       "spreads that risk more than** to see them, or pick a lower chance of expiring worthless).")
+        if not rows:
+            st.info("Every trade is hidden by the risk filter.")
+            return
         view = pd.DataFrame(rows)
         st.session_state["os_quote_rows"] = meta_rows
         cfg = {
@@ -718,8 +843,44 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                      "you are paid more than the stock's usual moves justify (good for sellers); Thin = less."),
             "What it means": st.column_config.TextColumn(width=640),
             "Insurance (buy)": st.column_config.TextColumn(
-                help="For spreads: the option to buy so the loss is capped, about 5% away, priced at the same "
-                     "volatility. Check its real price in your broker."),
+                help="For spreads: the option to buy so the loss is capped — the strike (out to about 5% away) that "
+                     "gives the best reward : risk while keeping at least a quarter of the premium. Real price "
+                     "when NSE prices are loaded, else priced at the sold option's volatility."),
+            "Monthly max % rise": st.column_config.TextColumn(
+                help="On average, how far the stock rose above the previous month's close at its highest point in a "
+                     "month (last 2 years of complete months), and the price that would be from today's."),
+            "Monthly max % fall": st.column_config.TextColumn(
+                help="On average, how far the stock fell below the previous month's close at its lowest point in a "
+                     "month, and the price that would be from today's."),
+            "Support / Resistance": st.column_config.TextColumn(
+                help="Nearest support below and resistance above the price: swing lows/highs of the last year merged "
+                     "when within 1.5%; (3×) = formed by 3 swings — more is stronger. Puts are sold below support, "
+                     "calls above resistance."),
+            "Strike check": st.column_config.TextColumn(
+                width=460,
+                help="✅ when a support (puts) / resistance (calls) stands between the price and the strike AND the "
+                     "strike is beyond the stock's usual move by expiry; also how many past months moved that far "
+                     "(intraday)."),
+            "Reward : Risk": st.column_config.TextColumn(
+                help="Max profit : max loss if held to expiry. 1 : 11 = you risk ₹11 to make ₹1, so one full loss "
+                     "wipes out about 11 wins. High-probability trades always look like this — the question is "
+                     "whether it is fair (see Risk check)."),
+            "Risk check": st.column_config.TextColumn(
+                help="Compares the reward : risk with what a fairly priced trade with the same probability of profit "
+                     "offers ((1 − p) ÷ p). ⚠️ means the insurance leg is expensive for what it protects — try "
+                     "another insurance strike or skip."),
+            "Max profit": st.column_config.TextColumn(help="Net premium kept, per lot when the lot size is known "
+                                                           "(from the Kotak Neo / Upstox sync), else per share."),
+            "Max loss": st.column_config.TextColumn(help="Spreads: (gap between the strikes − net premium), per lot "
+                                                         "or per share. Naked: no cap."),
+            "Loss if stopped": st.column_config.TextColumn(
+                help="Roughly what you lose if you buy back at the stop (Stop × premium): (stop − 1) × premium. "
+                     "A gap past the stop can cost more."),
+            "Expected P&L": st.column_config.TextColumn(
+                help="Average result if held to expiry, using the stock's own 60-day volatility for the odds (not "
+                     "the market's). Positive when the premium is rich for how the stock really moves. A model "
+                     "estimate, not a promise."),
+            "Lot": st.column_config.TextColumn(help="Lot size from the synced NSE prices (— when not known)."),
             "Max loss / share": st.column_config.TextColumn(
                 help="Spreads: gap between the two strikes minus the net premium kept. Naked options have no cap."),
         }
@@ -750,7 +911,12 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                 + "\n- **Premium vs stock's moves** — *Rich*: the premium pays for bigger moves than the stock "
                   "usually makes (good for a seller); *Thin*: it pays for less."
                 + "\n- **Insurance (buy)** and **Max loss / share** — for spreads: the option to buy so the loss is "
-                  "capped, and the most you can lose per share (gap between the strikes − net premium kept).")
+                  "capped, and the most you can lose per share (gap between the strikes − net premium kept)."
+                + "\n- **Reward : Risk** — max profit : max loss at expiry. A high probability of profit always "
+                  "comes with a poor ratio: fairly priced, a 90% trade risks about ₹9 to make ₹1, an 80% trade "
+                  "about ₹4, a 75% trade about ₹3 (nothing below 75% is suggested). **Risk check** flags trades worse than fair (usually an "
+                  "expensive insurance leg). **Loss if stopped** is what the stop is meant to hold you to; "
+                  "**Expected P&L** is the average result held to expiry with the stock's own volatility.")
         with st.expander(f"Past results and exit rules for each trade ({len(view)})"):
             det = pd.DataFrame({
                 "Month": view["Month"].values, "Stock": trade["stock"].values, "Sell": view["Sell"].values,

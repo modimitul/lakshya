@@ -178,6 +178,33 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.31
+
+- **Puts are sold below support, calls above resistance.** Support and resistance come from the stock's own
+  swing lows and highs of the last year (merged when within 1.5%; "3×" = formed by three swings). The strike
+  starts at the target chance of expiring worthless, is pushed beyond the stock's usual move by expiry, and,
+  when a support / resistance sits just past it (within 3%), goes past that level too.
+- **A stock with no clear trend is still traded at a level**: within 4% above a support formed by at least two
+  swings → *Bull put spread at support* (indices: naked put); within 4% below such a resistance → *Bear call
+  spread at resistance*. Otherwise it is skipped as before. (Its past test is run without the trend filter.)
+- **Monthly max % rise / fall** columns: on average over the last two years of complete months, how far the
+  stock rose above / fell below the previous month's close at its high / low — and that price from today's.
+  The strike is also checked against the usual move **by its own expiry** (a two-month contract against a
+  two-month range).
+- **Support / Resistance** and **Strike check** columns: ✅ when a level stands between the price and the
+  strike and the strike is beyond the usual move by expiry; plus how many past months moved that far.
+- **Probability of profit never below 75%**: the lowest "chance of expiring worthless" is now 75%, and a trade
+  whose probability of profit at the real prices is below 75% is left out (a strike you type yourself stays,
+  marked ⚠️).
+- **Reward : risk** shown for every spread, with a **Risk check** against what a fairly priced trade with the
+  same probability offers ((1 − p) ÷ p: about 1 : 9 at 90%, 1 : 4 at 80%, 1 : 3 at 75%). ⚠️ = the insurance
+  leg costs too much for what it protects.
+- **Smarter insurance leg**: instead of always ~5% away, the strike (out to 5%) with the best reward : risk that
+  still keeps at least a quarter of the premium — on real prices when synced.
+- Per-lot **Max profit, Max loss, Loss if stopped, Expected P&L** (lot size from the Kotak Neo / Upstox sync;
+  per share otherwise). Expected P&L = average result held to expiry with the stock's own volatility.
+- **Hide spreads that risk more than ₹X to make ₹1** (off by default).
+
 ## What's new in v3.30
 
 - **Daily sync of real strikes and premiums from your broker — Kotak Neo (or Upstox).** Every weekday

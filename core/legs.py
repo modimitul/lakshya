@@ -13,7 +13,7 @@ import pandas as pd
 
 from . import chain_reader as cr
 from . import expiry as _exp
-from .option_scan import TRADING_DAYS, bs_price, current_setup, hedge_width
+from .option_scan import TRADING_DAYS, best_hedge, bs_price, current_setup, implied_vol
 
 KINDS = ("naked_put", "put_spread", "put_or_spread", "call_spread", "naked_call", "condor", "covered_call")
 
@@ -74,19 +74,17 @@ def _side(closes, side: str, *, spot, tau: float, horizon: int, prob: float, ivp
         pk = cr.pick_strike(chain, side, S, tau, prob)
         if pk:
             k, p = float(pk[0]), float(pk[1])
-            w = hedge_width(S, index)
-            k2 = cr.nearest_listed(chain, k - w if side == "put" else k + w, side, k)
-            p2 = cr.premium_at(chain, k2, side)[0] if k2 == k2 else float("nan")
-            if not (p2 == p2 and p2 > 0) and hv == hv and k2 == k2:
-                p2 = float(bs_price(S, k2, tau, hv * (1 + ivp), side))
+            sig = implied_vol(S, k, tau, p, side)
+            sig = sig if sig == sig else (hv * (1 + ivp) if hv == hv else float("nan"))
+            k2, p2, _src = best_hedge(spot=S, strike=k, premium=p, tau=tau, kind=side, sigma=sig, index=index,
+                                      chain=chain)
             return k, p, k2, p2, "NSE prices"
     if not setup:
         return float("nan"), float("nan"), float("nan"), float("nan"), ""
     k = float(setup["strike"])
     p = float(bs_price(S, k, tau, hv * (1 + ivp), side)) if hv == hv else float(setup["premium"])
-    w = hedge_width(S, index)
-    k2 = k - w if side == "put" else k + w
-    p2 = float(bs_price(S, k2, tau, hv * (1 + ivp), side)) if hv == hv and k2 > 0 else float("nan")
+    k2, p2, _src = best_hedge(spot=S, strike=k, premium=p, tau=tau, kind=side,
+                              sigma=hv * (1 + ivp) if hv == hv else float("nan"), index=index)
     return k, round(p, 2), k2, round(p2, 2) if p2 == p2 else p2, "model"
 
 
