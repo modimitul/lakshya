@@ -151,9 +151,7 @@ def _default_months(today) -> list:
     """Next month and the month after (in December: January and February)."""
     from core import expiry as _exp
 
-    nxt = _exp.next_month_expiry(today)
-    after = _exp.monthly_expiry(nxt.year + (nxt.month == 12), nxt.month % 12 + 1)
-    return [nxt, after]
+    return _exp.default_months(today)
 
 
 def _month_choices(today) -> list:
@@ -225,6 +223,126 @@ def _read_chain_file(data: bytes, name: str) -> dict:
     return cr.read_file(data, name)
 
 
+_KOTAK_ABOUT = (
+    "Every weekday evening (after the 200 DMA fetch) the server reads each F&O stock's option chain from Kotak Neo "
+    "for the next two expiry months, so strikes and premiums in every scan are the market's. It uses only your "
+    "Kotak Neo **Trade API token**: Kotak's market-data calls need no daily authenticator code or MPIN, and "
+    "Lakshya never asks for them — so it cannot place orders. Kotak gives the last traded price of each strike "
+    "(no bid/ask); a strike that hasn't traded today is left blank so an old price is never used. Press "
+    "**Sync now** during market hours for live prices.")
+_KOTAK_SETUP = (
+    "In the Kotak Neo app or website: **More** → **Trade API** → **Generate application** → copy the token and "
+    "paste it below. It is stored encrypted on this server and never shown again. Don't share it with anyone. "
+    "If **Test** says the token was refused, add this server's IP address to the whitelisted IPs on the same "
+    "Trade API page and try again.")
+_UPSTOX_ABOUT = (
+    "Every weekday evening (after the 200 DMA fetch) the server reads each F&O stock's option chain from Upstox "
+    "for the next two expiry months. It uses Upstox's free **Analytics Token**: read-only (it cannot place "
+    "orders), valid for one year, no daily login. Gives last traded price, bid, ask and IV. Used only when no "
+    "Kotak Neo token is saved.")
+_UPSTOX_SETUP = (
+    "On upstox.com sign in → **Developer Apps** (create an app if you have none) → **Analytics** tab → "
+    "**Generate Token** → copy it and paste it below. It is stored encrypted on this server and is never shown "
+    "again. Don't share it with anyone.")
+
+
+def _provider_panel(mod, key: str, name: str, err, about: str, setup: str, label: str, placeholder: str,
+                    names: list, months: list, stock_list, renew_years: int | None = None) -> None:
+    """One broker's part of the option-price sync box: status, last result, Sync now / Test, token form."""
+    cfg = mod.settings()
+    last = cfg.get("last_sync") or {}
+    has = mod.has_token()
+    st.caption(about)
+    if has:
+        saved = pd.to_datetime(cfg.get("saved_at"), errors="coerce")
+        txt = "Token saved" + (f" on **{saved:%d-%b-%Y}**" if pd.notna(saved) else "")
+        if renew_years and pd.notna(saved):
+            txt += f" — renew before **{saved + pd.DateOffset(years=renew_years):%d-%b-%Y}**"
+        st.markdown(txt + ".")
+        if last:
+            ok, failed = last.get("ok") or [], last.get("failed") or {}
+            if last.get("error"):
+                st.error(last["error"])
+            else:
+                st.caption(f"Last sync: **{len(ok)}** chain(s), {last.get('rows', 0):,} strike rows"
+                           + (f" · {len(failed)} not found" if failed else "") + ".")
+            if failed:
+                plain_table(pd.DataFrame({"Stock · month": list(failed), "Why": list(failed.values())}),
+                            key=f"tbl_{key}_failed")
+        b1, b2, _b3 = st.columns([1, 1, 3])
+        if b1.button("Sync now", key=f"{key}_sync_now", type="primary",
+                     help=f"Fetch the option chains of {len(names)} F&O stock(s) for "
+                          + ", ".join(f"{m:%b-%y}" for m in months) + f" from {name} now."):
+            bar = st.progress(0.0, text=f"Syncing option prices from {name}…")
+
+            def _tick(i, n, stock):
+                bar.progress(min(i / max(n, 1), 1.0), text=f"Syncing {stock}… ({min(i + 1, n)}/{n})")
+
+            try:
+                res = mod.sync(names, months, stock_list=stock_list, today=_today_ist(), progress=_tick)
+                st.session_state["investbook_flash"] = (
+                    f"Synced real option prices from {name}: {len(res['ok'])} chain(s)"
+                    + (f", {len(res['failed'])} not found" if res["failed"] else "") + ".")
+            except err as exc:
+                mod.record_sync({"at": pd.Timestamp.now().isoformat(), "error": str(exc), "ok": [], "failed": {},
+                                 "rows": 0})
+                st.session_state["investbook_flash"] = f"⚠️ {name} sync failed: {exc}"
+            st.rerun()
+        if b2.button("Test", key=f"{key}_test", help=f"One call to {name} (NIFTY) to check the token."):
+            try:
+                st.success(mod.test_connection())
+            except err as exc:
+                st.error(str(exc))
+    if not state.is_admin():
+        if not has:
+            st.info(f"Ask the administrator to set up the {name} token.")
+        return
+    st.markdown("**" + ("Replace the token" if has else "Set up") + "** (administrator)")
+    st.caption(setup)
+    with st.form(f"{key}_token_form", clear_on_submit=True, border=False):
+        tok = st.text_input(label, type="password", placeholder=placeholder)
+        if st.form_submit_button(f"Save {name} token", type="primary"):
+            try:
+                mod.save_token(tok)
+                st.session_state["investbook_flash"] = f"{name} token saved (encrypted). Press Test, then Sync now."
+                st.rerun()
+            except err as exc:
+                st.error(str(exc))
+    if has and st.button("Remove token", key=f"{key}_remove"):
+        mod.clear_token()
+        st.session_state["investbook_flash"] = f"{name} token removed."
+        st.rerun()
+
+
+def _price_sync_section(names: list, months: list, stock_list) -> None:
+    """Daily sync of real option prices from a broker (Kotak Neo, or Upstox) — one box, a tab per broker."""
+    from core import dma_job, kotak, upstox
+
+    active = dma_job.option_provider()
+    if active is None:
+        head = "🔄 Daily sync of real option prices (Kotak Neo or Upstox) — not set up"
+    else:
+        name = getattr(active, "SOURCE", "Upstox")
+        last = active.settings().get("last_sync") or {}
+        when = pd.to_datetime(last.get("at"), errors="coerce")
+        if last.get("error"):
+            head = f"🔄 Daily {name} sync — ⚠️ last attempt failed" + (f" ({when:%d-%b %H:%M})" if pd.notna(when) else "")
+        elif pd.notna(when):
+            head = f"🔄 Daily {name} sync — on · last synced {when:%d-%b %H:%M}"
+        else:
+            head = f"🔄 Daily {name} sync — on · not synced yet"
+    with st.expander(head, expanded=active is None):
+        if kotak.has_token() and upstox.has_token():
+            st.caption("Both tokens are saved: the daily sync uses **Kotak Neo**; Upstox stays as a standby.")
+        t_kotak, t_upstox = st.tabs(["Kotak Neo", "Upstox"])
+        with t_kotak:
+            _provider_panel(kotak, "kotak", "Kotak Neo", kotak.KotakError, _KOTAK_ABOUT, _KOTAK_SETUP,
+                            "Kotak Neo API token", "<CONSUMER_KEY>", names, months, stock_list)
+        with t_upstox:
+            _provider_panel(upstox, "upstox", "Upstox", upstox.UpstoxError, _UPSTOX_ABOUT, _UPSTOX_SETUP,
+                            "Upstox Analytics Token", "<ANALYTICS_TOKEN>", names, months, stock_list, renew_years=1)
+
+
 def _chain_section(names: list, exps: list, expiry, today, stock_list, market: pd.DataFrame) -> None:
     """Upload NSE option-chain screenshots or the page's CSV, check the numbers read, save them for the
     scan to use (shared by everyone on this server)."""
@@ -234,7 +352,7 @@ def _chain_section(names: list, exps: list, expiry, today, stock_list, market: p
     from core import expiry as _exp
 
     chains = _load_chains()
-    with st.expander("📷 Use real NSE option prices — upload option-chain screenshots or CSV"):
+    with st.expander("📷 Or upload NSE option-chain screenshots / CSV (for stocks the sync misses)"):
         st.caption(
             "On nseindia.com open **Option Chain**, pick the stock and the **same expiry as the scan**, then either "
             "click **Download (.csv)** and upload that file (exact), or take screenshots and upload them (read "
@@ -457,6 +575,7 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
         v = pd.to_numeric(v, errors="coerce")
         return f"{v:.{d}f}%" if pd.notna(v) else ""
 
+    _price_sync_section(sorted(set(names)), months, stock_list)
     _chain_section(sorted(set(names)), sorted(set(exps) | set(months)), expiry, today, stock_list,
                    _dma.normalise_market(market))
     chains_all = _load_chains()
@@ -523,7 +642,9 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
             if prem_src == "you":
                 src_txt = "You" + (f" · {when:%d-%b}" if pd.notna(when) else "")
             elif prem_src == "chain":
-                src_txt = ("NSE prices" + (f" · {as_of:%d-%b %H:%M}" if pd.notna(as_of) else "")
+                srcs = set(ch["source"].astype(str))
+                via = next((f" via {b_}" for b_ in ("Kotak Neo", "Upstox") if b_ in srcs), "")
+                src_txt = (f"NSE prices{via}" + (f" · {as_of:%d-%b %H:%M}" if pd.notna(as_of) else "")
                            + (" · your strike" if strike_src == "you" else ""))
             elif strike_src == "you":
                 src_txt = "Your strike, model premium" + (f" · {when:%d-%b}" if pd.notna(when) else "")
@@ -705,7 +826,6 @@ VAL_FRAME = "valuations"
 
 def _valuation_section(market: pd.DataFrame, stock_list, held: pd.DataFrame, fno: set) -> None:
     """Stocks below / above their historical P/E, with industry P/E, from the person's Screener.in export."""
-    import datetime as _dt
 
     from core import dma as _dma
     from core import screener_import as si
@@ -808,7 +928,7 @@ def _valuation_section(market: pd.DataFrame, stock_list, held: pd.DataFrame, fno
 
     lo = data[data["pe"] < data["hist"]].assign(_g=lambda f: f["pe"] / f["hist"]).sort_values("_g")
     hi = data[data["pe"] >= data["hist"]].assign(_g=lambda f: f["pe"] / f["hist"]).sort_values("_g", ascending=False)
-    st.caption(f"P/E from your Screener.in export" + (f" (uploaded {up_at:%d-%b-%Y})" if pd.notna(up_at) else "")
+    st.caption("P/E from your Screener.in export" + (f" (uploaded {up_at:%d-%b-%Y})" if pd.notna(up_at) else "")
                + f", compared with its {si.HIST_LABELS[basis].lower()} historical P/E (Screener's average P/E over "
                "that period) and the industry P/E. The strategy combines valuation with the 200 DMA trend: puts only "
                "where the stock is cheap and the trend is not against you, call spreads only where it is expensive "

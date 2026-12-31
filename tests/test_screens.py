@@ -2506,3 +2506,145 @@ def test_v329_valuation_tables_and_strikes_everywhere(monkeypatch):
     assert g.at["GREENCO", "Strategy"] == "No options (not in F&O)" and g.at["GREENCO", jan_col] == ""
     at.toggle(key="val_only_tracked").set_value(False).run()
     assert any("OTHERCO" in set(f.value["Stock"]) for f in at.dataframe if "vs history" in f.value.columns)
+
+
+def test_v330_upstox_panel_and_synced_prices_in_scan(monkeypatch):
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    import numpy as np
+    import pandas as pd
+    import streamlit as st
+
+    import core.option_scan as osc
+    from core import expiry as ex
+    from core import upstox
+
+    st.cache_data.clear()
+    store = _v323_setup(monkeypatch)
+
+    def fake_scan(stock, closes, row, **kw):
+        return {"stock": stock, "state": "Pullback in an uptrend", "strategy": "Bull put spread", "side": "put",
+                "edge": osc.EDGE_STRONG, "why": "test", "spot": float(closes.iloc[-1]), "hv": 25.0, "strike": 120.0,
+                "premium": 1.2, "prob_otm": 91.0, "tau": kw["horizon"] / 252, "index": False, "dma200": 125.0,
+                "wait": False, "prob_used": 0.90, "bt_trades": 120, "bt_win_rate": 82.0, "bt_expiry_win_rate": 90.0,
+                "bt_avg_win": 0.6, "bt_avg_loss": -1.4, "bt_expectancy": 0.2, "bt_expectancy_pct_prem": 18.0}
+
+    monkeypatch.setattr(osc, "scan_stock", fake_scan)
+    at = app("screens/scans.py")
+    next(b for b in at.button if b.key == "dma_fetch_now").click()
+    at.run()
+    at.number_input(key="os_ath_drop").set_value(0)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any("not set up" in e.label for e in at.expander)                     # no token yet
+    assert not [b for b in at.button if b.key == "upstox_sync_now"]
+    # the administrator saves a token (form) — then Sync now appears
+    next(t for t in at.text_input if t.label == "Upstox Analytics Token").set_value("t" * 40)
+    next(b for b in at.button if b.label == "Save Upstox token").click()
+    at.run()
+    assert upstox.has_token()
+    assert any("Daily Upstox sync — on" in e.label for e in at.expander)
+    today = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    nxt = ex.next_month_expiry(today)
+    seen = {}
+
+    def fake_sync(names, months, **kw):
+        seen.update(names=names, months=months)
+        strikes = np.arange(100.0, 141.0, 5.0)
+        tbl = pd.DataFrame({"stock": "REDCO", "expiry": pd.Timestamp(nxt), "strike": strikes,
+                            "p_ltp": [0.10, 0.20, 0.35, 0.60, 1.05, 1.80, 3.00, 4.80, 7.20],
+                            "p_bid": np.nan, "p_ask": np.nan, "spot": 134.0, "as_of": pd.Timestamp("2026-12-31 16:45"),
+                            "source": "Upstox", "uploaded_at": pd.Timestamp("2026-12-31 16:45")})
+        store.save_frame("_shared", "option_chain", tbl)
+        res = {"ok": ["REDCO Jan"], "failed": {"OTHER Jan": "No Jan contract listed"}, "rows": 9,
+               "months": [m.isoformat() for m in months], "at": "2026-12-31T16:45:00"}
+        upstox.record_sync(res)
+        return res
+
+    monkeypatch.setattr(upstox, "sync", fake_sync)
+    next(b for b in at.button if b.key == "upstox_sync_now").click()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert "REDCO" in seen["names"] and seen["months"][0] == nxt
+    ed = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
+    v = _scan_row(ed, "REDCO", nxt)
+    assert v["Numbers from"].startswith("NSE prices via Upstox · 31-Dec 16:45")
+    assert v["Strike"] != 120.0 and v["Strikes"].startswith(f"Sell {v['Strike']:,.0f} PE ₹")
+    assert any("last synced 31-Dec 16:45" in e.label for e in at.expander)
+    failed = next(f.value for f in at.dataframe if "Stock · month" in f.value.columns)
+    assert failed.iloc[0]["Why"] == "No Jan contract listed"
+
+
+def test_v330_kotak_panel_and_synced_prices_in_scan(monkeypatch):
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    import numpy as np
+    import pandas as pd
+    import streamlit as st
+
+    import core.option_scan as osc
+    from core import expiry as ex
+    from core import kotak
+
+    st.cache_data.clear()
+    store = _v323_setup(monkeypatch)
+
+    def fake_scan(stock, closes, row, **kw):
+        return {"stock": stock, "state": "Pullback in an uptrend", "strategy": "Bull put spread", "side": "put",
+                "edge": osc.EDGE_STRONG, "why": "test", "spot": float(closes.iloc[-1]), "hv": 25.0, "strike": 120.0,
+                "premium": 1.2, "prob_otm": 91.0, "tau": kw["horizon"] / 252, "index": False, "dma200": 125.0,
+                "wait": False, "prob_used": 0.90, "bt_trades": 120, "bt_win_rate": 82.0, "bt_expiry_win_rate": 90.0,
+                "bt_avg_win": 0.6, "bt_avg_loss": -1.4, "bt_expectancy": 0.2, "bt_expectancy_pct_prem": 18.0}
+
+    monkeypatch.setattr(osc, "scan_stock", fake_scan)
+    at = app("screens/scans.py")
+    next(b for b in at.button if b.key == "dma_fetch_now").click()
+    at.run()
+    at.number_input(key="os_ath_drop").set_value(0)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any("(Kotak Neo or Upstox) — not set up" in e.label for e in at.expander)
+    assert not [b for b in at.button if b.key == "kotak_sync_now"]
+    bad = next(t for t in at.text_input if t.label == "Kotak Neo API token")
+    assert bad.proto.type == bad.proto.PASSWORD                                  # masked while typing
+    bad.set_value("ec6a746c-e44b-455e-abf2-c13352b2fc45")
+    next(b for b in at.button if b.label == "Save Kotak Neo token").click()
+    at.run()
+    assert kotak.has_token()
+    assert any("Daily Kotak Neo sync — on · not synced yet" in e.label for e in at.expander)
+    today = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    nxt = ex.next_month_expiry(today)
+    seen = {}
+
+    def fake_sync(names, months, **kw):
+        seen.update(names=names, months=months)
+        strikes = np.arange(100.0, 141.0, 5.0)
+        tbl = pd.DataFrame({"stock": "REDCO", "expiry": pd.Timestamp(nxt), "strike": strikes,
+                            "p_ltp": [0.10, 0.20, 0.35, 0.60, 1.05, 1.80, 3.00, 4.80, 7.20],
+                            "spot": np.nan, "as_of": pd.Timestamp("2026-12-31 16:45"), "source": "Kotak Neo",
+                            "uploaded_at": pd.Timestamp("2026-12-31 16:45")})
+        store.save_frame("_shared", "option_chain", tbl)
+        res = {"ok": ["REDCO Jan"], "failed": {"OTHER": "OTHER has no options listed on Kotak Neo"}, "rows": 9,
+               "months": [m.isoformat() for m in months], "at": "2026-12-31T16:45:00"}
+        kotak.record_sync(res)
+        return res
+
+    monkeypatch.setattr(kotak, "sync", fake_sync)
+    next(b for b in at.button if b.key == "kotak_sync_now").click()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert "REDCO" in seen["names"] and seen["months"][0] == nxt
+    ed = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
+    v = _scan_row(ed, "REDCO", nxt)
+    assert v["Numbers from"].startswith("NSE prices via Kotak Neo · 31-Dec 16:45")
+    assert v["Strike"] != 120.0 and v["Strikes"].startswith(f"Sell {v['Strike']:,.0f} PE ₹")
+    assert any("Daily Kotak Neo sync — on · last synced 31-Dec 16:45" in e.label for e in at.expander)
+    failed = next(f.value for f in at.dataframe if "Stock · month" in f.value.columns)
+    assert failed.iloc[0]["Why"] == "OTHER has no options listed on Kotak Neo"
+    # Test button reports the real call's outcome (here: a refused token)
+    monkeypatch.setattr(kotak, "test_connection", lambda: (_ for _ in ()).throw(kotak.KotakError(kotak.REFUSED)))
+    next(b for b in at.button if b.key == "kotak_test").click()
+    at.run()
+    assert any("refused the API token" in e.value for e in at.error)

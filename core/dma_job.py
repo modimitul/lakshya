@@ -25,7 +25,7 @@ SHARED = "_shared"
 
 def run(dry_run: bool = False, fetcher=None, pause: float = 0.6, results_fetcher=None,
         include_watchlist: bool = True, extra: list[str] | None = None, searcher=None,
-        ath_fetcher=None) -> dict:
+        ath_fetcher=None, sync_options: bool = True) -> dict:
     """Refresh the 200 DMA for all owners' held Equity/ETF stocks plus the Stocks Management
     equities (put candidates not held yet)."""
     slugs = [u["slug"] for u in store.load_users()]
@@ -64,7 +64,49 @@ def run(dry_run: bool = False, fetcher=None, pause: float = 0.6, results_fetcher
     for stock, why in summary["failed"].items():
         log.warning("  %s: %s", stock, why)
     summary["stocks"] = stocks
+    summary["options"] = sync_option_prices(sorted(fno), stock_list) if sync_options and not dry_run else None
     return summary
+
+
+def option_provider():
+    """The broker module used for the daily option-price sync: Kotak Neo when its token is saved, else
+    Upstox when its token is saved, else None."""
+    from . import kotak, upstox
+
+    if kotak.has_token():
+        return kotak
+    if upstox.has_token():
+        return upstox
+    return None
+
+
+def sync_option_prices(names: list[str], stock_list, months=None) -> dict | None:
+    """Real option prices for the F&O stocks from Kotak Neo or Upstox (whichever has a token saved), for
+    next month and the month after. Never raises: a failure is logged and shown on the Scans page."""
+    from zoneinfo import ZoneInfo
+
+    from . import expiry as _exp
+
+    provider = option_provider()
+    if not names or provider is None:
+        return None
+    name = getattr(provider, "SOURCE", "Upstox")
+    err_cls = getattr(provider, "KotakError", None) or getattr(provider, "UpstoxError")
+    today = pd.Timestamp.now(tz=ZoneInfo("Asia/Kolkata")).date()
+    months = months or _exp.default_months(today)
+    try:
+        res = provider.sync(names, months, stock_list=stock_list, today=today)
+        log.info("%s option prices: %d chain(s) saved (%d rows); %d failed", name, len(res["ok"]), res["rows"],
+                 len(res["failed"]))
+        for k, why in res["failed"].items():
+            log.warning("  %s: %s", k, why)
+        res["provider"] = name
+        return res
+    except err_cls as exc:
+        log.warning("%s option prices not synced: %s", name, exc)
+        provider.record_sync({"at": pd.Timestamp.now().isoformat(), "error": str(exc), "ok": [], "failed": {},
+                              "rows": 0, "months": [m.isoformat() for m in months]})
+        return {"error": str(exc), "ok": [], "failed": {}, "rows": 0, "provider": name}
 
 
 def fill_listed_tickers(stock_list: pd.DataFrame | None, market: pd.DataFrame) -> list[str]:
@@ -100,9 +142,10 @@ def market_frame() -> pd.DataFrame:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Refresh the 200-day moving average of held stocks.")
     ap.add_argument("--dry-run", action="store_true", help="fetch and report, save nothing")
+    ap.add_argument("--no-options", action="store_true", help="skip the option-price sync (Kotak Neo / Upstox)")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    summary = run(dry_run=args.dry_run)
+    summary = run(dry_run=args.dry_run, sync_options=not args.no_options)
     if summary["stocks"] and not summary["ok"]:
         return 2   # nothing could be fetched: surface it in `systemctl status lakshya-dma`
     return 0

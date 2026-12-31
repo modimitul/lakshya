@@ -75,6 +75,13 @@ def next_month_expiry(today: dt.date) -> dt.date:
     return monthly_expiry(y, m)
 
 
+def default_months(today: dt.date) -> list[dt.date]:
+    """Next month and the month after (in December: January and February) — what the scans show."""
+    nxt = next_month_expiry(today)
+    y, m = _add_months(nxt.year, nxt.month, 1)
+    return [nxt, monthly_expiry(y, m)]
+
+
 def sessions_until(today: dt.date, expiry: dt.date) -> int:
     """Trading sessions after today up to and including expiry day (the scan runs after the close)."""
     n, d = 0, today + dt.timedelta(days=1)
@@ -89,4 +96,5 @@ def label(expiry: dt.date, today: dt.date) -> str:
 
 
 __all__ = ["NSE_HOLIDAYS", "is_trading_day", "monthly_expiry", "upcoming_expiries", "next_month_expiry",
+           "default_months",
            "sessions_until", "label"]

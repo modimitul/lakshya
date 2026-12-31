@@ -1789,3 +1789,350 @@ def test_v329_new_columns_keep_their_place_in_saved_layouts():
     assert order(cols, saved, ["Sell"]) == ["Month", "Stock", "Spot", "Strategy", "Strikes", "Strike", "Premium",
                                             "Bid / Ask", "Edge"]
     assert order(["Stock", "Qty", "Avg", "CMP", "Days held"], ["CMP"], []) == ["CMP", "Stock", "Qty", "Avg", "Days held"]
+
+
+# ---------------------------------------------------------------- v3.30 --
+def _upstox_fakes():
+    """Fake Upstox HTTP: the instruments file and option chains shaped as in Upstox's documentation."""
+    import gzip
+    import json
+
+    def ms(y, m, d):                                   # Upstox gives expiry as epoch ms (end of day IST)
+        return int(pd.Timestamp(f"{y}-{m:02d}-{d:02d} 23:59:59", tz="Asia/Kolkata").timestamp() * 1000)
+
+    inst = [
+        {"segment": "NSE_EQ", "instrument_type": "EQ", "trading_symbol": "RELIANCE",
+         "instrument_key": "NSE_EQ|INE002A01018"},
+        *[{"segment": "NSE_FO", "instrument_type": t, "underlying_symbol": "RELIANCE", "asset_symbol": "RELIANCE",
+           "underlying_key": "NSE_EQ|INE002A01018", "expiry": e, "lot_size": 500, "strike_price": 1300.0,
+           "instrument_key": f"NSE_FO|{i}"}
+          for i, (t, e) in enumerate([("CE", ms(2027, 1, 25)), ("PE", ms(2027, 1, 25)), ("CE", ms(2027, 2, 23))])],
+        {"segment": "NSE_FO", "instrument_type": "CE", "underlying_symbol": "NIFTY", "underlying_key":
+         "NSE_INDEX|Nifty 50", "expiry": ms(2027, 1, 20), "lot_size": 75, "instrument_key": "NSE_FO|9"},   # weekly
+        {"segment": "NSE_FO", "instrument_type": "PE", "underlying_symbol": "NIFTY", "underlying_key":
+         "NSE_INDEX|Nifty 50", "expiry": ms(2027, 1, 25), "lot_size": 75, "instrument_key": "NSE_FO|10"},
+        {"segment": "NSE_FO", "instrument_type": "FUT", "underlying_symbol": "TCS", "underlying_key": "NSE_EQ|X",
+         "expiry": ms(2027, 1, 25), "instrument_key": "NSE_FO|11"},                                        # futures only
+    ]
+    gz = gzip.compress(json.dumps(inst).encode())
+
+    def chain(spot, strikes, call, put):
+        return {"status": "success", "data": [
+            {"expiry": "2027-01-25", "pcr": 1.1, "strike_price": k, "underlying_key": "NSE_EQ|INE002A01018",
+             "underlying_spot_price": spot,
+             "call_options": {"instrument_key": "NSE_FO|1", "market_data": {"ltp": c[0], "close_price": c[0],
+                              "bid_price": c[1], "bid_qty": 500, "ask_price": c[2], "ask_qty": 500, "volume": 10,
+                              "oi": 100, "prev_oi": 90},
+                              "option_greeks": {"vega": 1, "theta": -1, "gamma": 0, "delta": 0.2, "iv": c[3], "pop": 80}},
+             "put_options": {"instrument_key": "NSE_FO|2", "market_data": {"ltp": p[0], "close_price": p[0],
+                             "bid_price": p[1], "bid_qty": 500, "ask_price": p[2], "ask_qty": 500, "volume": 10,
+                             "oi": 100, "prev_oi": 90},
+                             "option_greeks": {"vega": 1, "theta": -1, "gamma": 0, "delta": -0.2, "iv": p[3], "pop": 80}}}
+            for k, c, p in zip(strikes, call, put)]}
+
+    calls = []
+
+    class R:
+        def __init__(self, code=200, body=None, content=b""):
+            self.status_code, self._b, self.content = code, body, content
+
+        def json(self):
+            return self._b
+
+    class Http:
+        def __init__(self, refuse=False):
+            self.refuse = refuse
+
+        def get(self, url, params=None, headers=None, timeout=None):
+            calls.append((url, dict(params or {}), dict(headers or {})))
+            if url.endswith("NSE.json.gz"):
+                return R(content=gz)
+            if self.refuse:
+                return R(401, {"status": "error"})
+            assert headers["Authorization"].startswith("Bearer ")
+            if params["instrument_key"] == "NSE_EQ|INE002A01018" and params["expiry_date"] == "2027-01-25":
+                return R(body=chain(1232.70, [1300.0, 1350.0, 1400.0],
+                                    [(9.20, 9.15, 9.25, 21.43), (3.85, 3.80, 3.90, 23.51), (2.05, 2.00, 2.05, 26.76)],
+                                    [(71.0, 70.25, 70.95, 24.42), (119.0, 113.3, 116.75, 30.08), (0, 0, 0, 0)]))
+            if params["instrument_key"] == "NSE_EQ|INE002A01018":
+                return R(body=chain(1232.70, [1400.0], [(9.9, 9.8, 10.0, 24.0)], [(170, 169, 171, 30.0)]))
+            return R(body={"status": "success", "data": []})
+
+    return Http, calls
+
+
+def test_v330_upstox_instruments_and_chain_parsing():
+    import datetime as dt
+    import gzip
+    import json
+
+    from core import upstox
+
+    Http, calls = _upstox_fakes()
+    gz = Http().get(upstox.INSTRUMENTS_URL).content
+    m = upstox.parse_instruments(gz)
+    rel = m[m["symbol"] == "RELIANCE"]
+    assert set(rel["underlying_key"]) == {"NSE_EQ|INE002A01018"}
+    assert sorted(pd.to_datetime(rel["expiry"]).dt.date) == [dt.date(2027, 1, 25), dt.date(2027, 2, 23)]
+    assert "TCS" not in set(m["symbol"])                                     # futures-only: no options
+    # the monthly contract is the last expiry of that month (NIFTY also has a weekly one)
+    assert upstox.listed_expiry(m, "NIFTY", dt.date(2027, 1, 25)) == dt.date(2027, 1, 25)
+    assert upstox.listed_expiry(m, "RELIANCE", dt.date(2027, 3, 30)) is None
+    payload = Http().get(upstox.CHAIN_URL, params={"instrument_key": "NSE_EQ|INE002A01018",
+                                                   "expiry_date": "2027-01-25"},
+                         headers={"Authorization": "Bearer x"}).json()
+    t, spot = upstox.parse_chain(payload)
+    assert spot == 1232.70 and list(t["strike"]) == [1300.0, 1350.0, 1400.0]
+    r = t.set_index("strike")
+    assert r.at[1350.0, "c_ltp"] == 3.85 and r.at[1350.0, "c_bid"] == 3.80 and r.at[1350.0, "c_ask"] == 3.90
+    assert r.at[1300.0, "p_iv"] == 24.42 and r.at[1400.0, "c_iv"] == 26.76
+    assert r.loc[1400.0, ["p_ltp", "p_bid", "p_ask", "p_iv"]].isna().all()      # 0 = no trade / no quote
+    assert upstox.parse_chain({"status": "success", "data": []})[0].empty
+    assert upstox.parse_instruments(json.dumps([]).encode()).empty                  # plain JSON also accepted
+    assert gzip.decompress(gz)                                                      # sanity
+
+
+def test_v330_upstox_sync_saves_prices_and_token_is_encrypted(tmp_path, monkeypatch):
+    import datetime as dt
+    import sqlite3
+
+    import pytest
+
+    from core import chain_reader as cr
+    from core import store, upstox
+
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(upstox.time, "sleep", lambda s: None)
+    Http, calls = _upstox_fakes()
+    with pytest.raises(upstox.UpstoxError):
+        upstox.sync(["RELIANCE"], [dt.date(2027, 1, 25)], http=Http())              # no token yet
+    with pytest.raises(upstox.UpstoxError):
+        upstox.save_token("short")
+    secret = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.TEST-ANALYTICS-TOKEN-NOT-REAL"
+    upstox.save_token(secret)
+    assert upstox.has_token()
+    db = tmp_path / "lakshya.db"
+    blob = b"".join(bytes(str(r), "utf-8") for r in sqlite3.connect(db).execute("select * from meta").fetchall())
+    assert b"upstox_settings" in blob and b"token_enc" in blob                    # the settings row is there
+    assert secret.encode() not in blob                                              # stored encrypted only
+    # an earlier screenshot for the same stock/month is replaced; other stocks are kept
+    store.save_frame("_shared", "option_chain", pd.DataFrame({
+        "stock": ["RELIANCE", "TCS"], "expiry": [pd.Timestamp("2027-01-25")] * 2, "strike": [1000.0, 3000.0],
+        "c_ltp": [1.0, 2.0], "spot": [1100.0, 3100.0], "as_of": [pd.Timestamp("2026-12-28")] * 2,
+        "source": ["Screenshot", "Screenshot"], "uploaded_at": [pd.Timestamp("2026-12-28")] * 2}))
+    res = upstox.sync(["RELIANCE", "TCS", "NOSUCH"], [dt.date(2027, 1, 25), dt.date(2027, 2, 23)],
+                      http=Http(), today=dt.date(2026, 12, 31))
+    assert res["ok"] == ["RELIANCE Jan", "RELIANCE Feb"] and res["rows"] == 4
+    assert "TCS" in res["failed"] and "NOSUCH" in res["failed"]
+    auth = [h["Authorization"] for u, p, h in calls if u == upstox.CHAIN_URL]
+    assert auth and all(a == f"Bearer {secret}" for a in auth)                      # token only in the header
+    saved = store.load_frame("_shared", "option_chain")
+    rel_jan = saved[(saved["stock"] == "RELIANCE") & (pd.to_datetime(saved["expiry"]) == "2027-01-25")]
+    assert sorted(rel_jan["strike"]) == [1300.0, 1350.0, 1400.0] and set(rel_jan["source"]) == {"Upstox"}
+    assert (saved["stock"] == "TCS").sum() == 1                                     # untouched
+    tbl = rel_jan[cr.CHAIN_COLUMNS]
+    tau = 17 / 252
+    assert cr.pick_strike(tbl, "call", 1232.70, tau, 0.85)[0] in (1350.0, 1400.0)
+    assert upstox.settings()["last_sync"]["rows"] == 4
+    # a refused token stops the sync with a clear message
+    with pytest.raises(upstox.UpstoxError, match="refused the token"):
+        upstox.sync(["RELIANCE"], [dt.date(2027, 1, 25)], http=Http(refuse=True))
+    upstox.clear_token()
+    assert not upstox.has_token()
+
+
+def test_v330_daily_job_syncs_option_prices_only_with_a_token(tmp_path, monkeypatch):
+    from core import dma_job, upstox
+
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    assert dma_job.sync_option_prices(["RELIANCE"], None) is None                   # no token: nothing happens
+    upstox.save_token("x" * 40)
+    seen = {}
+
+    def fake_sync(names, months, **kw):
+        seen.update(names=names, months=months)
+        return {"ok": ["RELIANCE Jan"], "failed": {}, "rows": 3, "months": [], "at": ""}
+
+    monkeypatch.setattr(upstox, "sync", fake_sync)
+    res = dma_job.sync_option_prices(["RELIANCE"], None)
+    assert res["rows"] == 3 and seen["names"] == ["RELIANCE"] and len(seen["months"]) == 2
+
+    def broken(*a, **k):
+        raise upstox.UpstoxError("Upstox refused the token (expired or revoked?).")
+
+    monkeypatch.setattr(upstox, "sync", broken)
+    res = dma_job.sync_option_prices(["RELIANCE"], None)
+    assert "refused" in res["error"] and "refused" in upstox.settings()["last_sync"]["error"]
+
+
+# ----------------------------------------------------------------- v3.30 Kotak Neo --
+def _kotak_fakes():
+    """Fake Kotak Neo market-data HTTP, shaped as in Kotak's SDK docs (expiries.md, option_chain.md)."""
+
+    def leg(sym, k, opt, ltp, vol, close=None):
+        return {"instrument": {"neoSymbol": f"nse_fo|{k}{opt}", "symbol": f"{sym}27JAN{k}{opt}", "optionType": opt,
+                               "strikePrice": str(k), "moneyness": "OTM"},
+                "quote": {"ltp": f"{ltp:.4f}", "open": "1.0000", "high": "2.0000", "low": "0.5000",
+                          "prevClose": "1.1000", "close": close, "volume": vol},
+                "openInterest": {"current": 1000, "previous": 900, "change": 100, "changePct": 11.1}}
+
+    def chain(sym, expiry, calls, puts, lot="500"):
+        return {"data": {"common_data": {"mktLot": lot, "multiplier": "1", "unlSymbol": sym, "exSeg": "nse_fo",
+                                         "expiryDt": expiry},
+                         "call": [leg(sym, k, "CE", *v) for k, v in calls],
+                         "put": [leg(sym, k, "PE", *v) for k, v in puts]}}
+
+    expiries = {"RELIANCE": ["2027-01-25", "2027-02-23", "2027-03-30"],
+                "INFY": ["2027-01-25", "2027-02-23"],
+                "NIFTY": ["2027-01-13", "2027-01-20", "2027-01-25", "2027-02-23"],
+                "TCS": []}
+    calls = []
+
+    class R:
+        def __init__(self, code=200, body=None, headers=None):
+            self.status_code, self._b, self.headers = code, body, headers or {}
+
+        def json(self):
+            return self._b
+
+    class Http:
+        def __init__(self, refuse=False):
+            self.refuse = refuse
+
+        def get(self, url, params=None, headers=None, timeout=None):
+            calls.append((url, dict(params or {}), dict(headers or {})))
+            if self.refuse:
+                return R(403, {"emsg": "Invalid session, please re-login"})
+            assert not headers["Authorization"].startswith("Bearer")          # plain token, as the SDK sends
+            sym = params["underlying"]
+            if url.endswith("/expiries"):
+                return R(body={"exchange": "nse_fo", "underlying": sym, "expiries": expiries.get(sym, [])})
+            assert url.endswith("/option-chain") and params["instrument_type"] == "option"
+            if sym == "INFY" and int(params["count"]) > 40:
+                return R(400, {"emsg": "count not supported"})
+            if sym == "RELIANCE" and params["expiry"] == "2027-01-25":
+                return R(body=chain("RELIANCE", "2027-01-25",
+                                    [(1300, (9.20, 15000)), (1350, (3.85, 8000)), (1400, (2.05, 0))],   # 1400 CE: no trade
+                                    [(1150, (4.10, 9000)), (1350, (120.0, 0, "119.5000"))]))           # settled close
+            if sym in ("RELIANCE", "INFY", "NIFTY"):
+                return R(body=chain(sym, params["expiry"], [(1500, (6.5, 100))], [(1100, (7.5, 100))]))
+            return R(body={"data": {"common_data": {}, "call": [], "put": []}})
+
+    return Http, calls
+
+
+def test_v330_kotak_parsing_follows_the_documented_shapes():
+    import datetime as dt
+
+    from core import kotak
+
+    Http, calls = _kotak_fakes()
+    exps = kotak.fetch_expiries("NIFTY", token="k" * 36, http=Http())
+    assert exps[0] == dt.date(2027, 1, 13) and len(exps) == 4
+    from core import option_sync
+    assert option_sync.month_contract(exps, dt.date(2027, 1, 26)) == dt.date(2027, 1, 25)    # monthly, not weekly
+    assert option_sync.month_contract(exps, dt.date(2027, 3, 30)) is None
+    t, info = kotak.fetch_chain("RELIANCE", dt.date(2027, 1, 25), token="k" * 36, http=Http(), count=60)
+    url, params, headers = calls[-1]
+    assert params == {"exchange": "nse_fo", "underlying": "RELIANCE", "expiry": "2027-01-25",
+                      "instrument_type": "option", "count": 60}
+    assert headers["Authorization"] == "k" * 36 and "form-urlencoded" in headers["Content-Type"]
+    assert list(t["strike"]) == [1150.0, 1300.0, 1350.0, 1400.0]
+    row = t.set_index("strike")
+    assert row.at[1300.0, "c_ltp"] == 9.20 and row.at[1150.0, "p_ltp"] == 4.10
+    assert pd.isna(row.at[1400.0, "c_ltp"])                     # no trade today: the old 2.05 is not used
+    assert row.at[1350.0, "p_ltp"] == 119.5                      # untraded but settled: the close is used
+    assert info["lot"] == 500 and info["expiry"] == dt.date(2027, 1, 25) and info["traded"] == 3   # 1400 has no price today
+    with pytest.raises(kotak.KotakError, match="no option chain"):
+        kotak.parse_chain({"stat": "Not_Ok", "emsg": "Something went wrong"})
+    with pytest.raises(kotak.KotakError, match="no expiry list"):
+        kotak.parse_expiries({"emsg": "bad underlying"})
+
+
+def test_v330_kotak_sync_saves_prices_token_encrypted_and_never_in_logs(tmp_path, monkeypatch):
+    import datetime as dt
+    import sqlite3
+
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core import kotak, store
+
+    monkeypatch.setattr(kotak.time, "sleep", lambda s: None)
+    Http, calls = _kotak_fakes()
+    with pytest.raises(kotak.KotakError, match="No Kotak Neo API token"):
+        kotak.sync(["RELIANCE"], [dt.date(2027, 1, 25)], http=Http())
+    with pytest.raises(kotak.KotakError):
+        kotak.save_token("short")
+    secret = "ec6a746c-e44b-455e-abf2-c13352b2fc45"            # the documented format, not a real token
+    kotak.save_token(secret)
+    assert kotak.has_token()
+    db = next(tmp_path.glob("*.db"))
+    blob = b"".join(str(r).encode() for r in sqlite3.connect(db).execute("select * from meta"))
+    assert b"kotak_settings" in blob and secret.encode() not in blob               # stored encrypted only
+    months = [dt.date(2027, 1, 25), dt.date(2027, 2, 23)]
+    res = kotak.sync(["RELIANCE", "TCS", "INFY"], months, http=Http(), today=dt.date(2026, 12, 31))
+    assert res["ok"] == ["RELIANCE Jan", "RELIANCE Feb", "INFY Jan", "INFY Feb"]
+    assert res["failed"] == {"TCS": "TCS has no options listed on Kotak Neo"}
+    assert kotak.settings()["count"] == 40                      # the wider chain was refused: remembered
+    assert all(h["Authorization"] == secret for _u, _p, h in calls if h)
+    chains = store.load_frame("_shared", "option_chain")
+    rel = chains[(chains["stock"] == "RELIANCE") & (pd.to_datetime(chains["expiry"]) == pd.Timestamp(months[0]))]
+    assert set(rel["source"]) == {"Kotak Neo"} and len(rel) == 4
+    # spot from put-call parity at 1350 (the only strike with both prices): 3.85 − 119.5 + 1350·e^(−r·τ)
+    tau = (dt.date(2027, 1, 25) - dt.date(2026, 12, 31)).days / 365.0
+    assert rel["spot"].iloc[0] == pytest.approx(3.85 - 119.5 + 1350 * __import__("math").exp(-0.065 * tau))
+    assert pd.Timestamp(rel["listed_expiry"].iloc[0]).date() == dt.date(2027, 1, 25)
+    assert kotak.settings()["last_sync"]["rows"] == len(chains)
+    # a refused token stops the whole run with a clear message (and no token in it)
+    with pytest.raises(kotak.KotakError, match="refused the API token") as e:
+        kotak.sync(["RELIANCE"], months, http=Http(refuse=True))
+    assert secret not in str(e.value)
+    assert kotak.test_connection(http=Http()).startswith("Connected — NIFTY ")
+    kotak.clear_token()
+    assert not kotak.has_token()
+
+
+def test_v330_daily_job_prefers_kotak_then_upstox(tmp_path, monkeypatch):
+    from core import dma_job, kotak, upstox
+
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    assert dma_job.option_provider() is None
+    upstox.save_token("u" * 40)
+    assert dma_job.option_provider() is upstox
+    kotak.save_token("k" * 36)
+    assert dma_job.option_provider() is kotak
+    seen = {}
+
+    def fake_sync(names, months, **kw):
+        seen.update(names=names, months=months)
+        return {"ok": ["RELIANCE Jan"], "failed": {}, "rows": 5, "months": [], "at": ""}
+
+    monkeypatch.setattr(kotak, "sync", fake_sync)
+    res = dma_job.sync_option_prices(["RELIANCE"], None)
+    assert res["provider"] == "Kotak Neo" and res["rows"] == 5 and len(seen["months"]) == 2
+
+    def broken(*a, **k):
+        raise kotak.KotakError(kotak.REFUSED)
+
+    monkeypatch.setattr(kotak, "sync", broken)
+    res = dma_job.sync_option_prices(["RELIANCE"], None)
+    assert "refused" in res["error"] and "refused" in kotak.settings()["last_sync"]["error"]
+
+
+def test_v330_kotak_sync_stops_early_when_kotak_is_unreachable(tmp_path, monkeypatch):
+    import datetime as dt
+
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core import kotak
+
+    monkeypatch.setattr(kotak.time, "sleep", lambda s: None)
+    kotak.save_token("k" * 36)
+    tries = []
+
+    class Down:
+        def get(self, url, **kw):
+            tries.append(url)
+            raise ConnectionError("network unreachable")
+
+    with pytest.raises(kotak.KotakError, match="stopped after 3 stocks"):
+        kotak.sync([f"S{i}" for i in range(50)], [dt.date(2027, 1, 25)], http=Down())
+    assert len(tries) == 3 * kotak.RETRIES                       # 3 stocks x retries, not 50 stocks

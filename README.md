@@ -178,6 +178,39 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.30
+
+- **Daily sync of real strikes and premiums from your broker — Kotak Neo (or Upstox).** Every weekday
+  evening, right after the 200 DMA fetch (16:45 IST), the server reads each F&O stock's option chain for
+  the next two expiry months (in December: January and February) and saves it, so the strike, premium,
+  insurance leg and **Strikes** columns in every scan come from the market instead of a model.
+  **Numbers from** shows "NSE prices via Kotak Neo · date time".
+- **Kotak Neo** (used when its token is saved): set it up once under Scans → **🔄 Daily sync of real option
+  prices** → **Kotak Neo** tab (administrator). In the Neo app or website: More → Trade API → Generate
+  application → copy the token and paste it in. It is stored encrypted (the server's existing key) and
+  never shown again.
+  - **No daily login.** Kotak's market-data calls (expiries, option chain) authenticate with that token
+    alone — per Kotak's official SDK (kotakneoapi 3.0.13) and its docs. Lakshya never asks for your
+    authenticator code or MPIN, which Kotak needs for orders, so it cannot trade.
+  - Kotak gives the **last traded price** of each strike (no bid/ask). A strike that hasn't traded today
+    is left blank (or uses Kotak's settlement close once published), so a days-old price never passes for
+    today's premium — the scan then picks the nearest strike that did trade, or falls back to the model
+    and says so.
+  - It asks for a wide chain (60 strikes) so far out-of-the-money strikes are included, and drops to
+    Kotak's default (40) by itself if the wider one is refused.
+  - If **Test** says the token was refused: regenerate it, and if Kotak's Trade API page lists
+    whitelisted IPs, add the server's (Lightsail) static IP there.
+- **Upstox** remains as a standby (read-only Analytics Token, valid one year) in the second tab; it is
+  used only when no Kotak token is saved.
+- **Test** checks the token with one real call (NIFTY); **Sync now** fetches immediately (use it in
+  market hours for live prices). The box shows the last sync and any stock not found.
+- Synced prices replace earlier screenshots/CSVs for the same stock and month; uploads still work for
+  anything the sync misses. Retries with back-off on network errors and rate limits (429).
+- Command line: `python -m core.dma_job --no-options` skips the sync; the timer's time limit is now 40 min.
+- Not yet run against Kotak's live servers from the build machine (no network there): tests use fake
+  responses in the documented shape. Press **Test** after deploying.
+- NSE's own website is still never read automatically (its terms forbid automated collection).
+
 ## What's new in v3.29
 
 - **Candle streaks: every stock with 7 or more in a row, counted two ways.** The old tables showed only

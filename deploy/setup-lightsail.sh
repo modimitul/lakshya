@@ -111,7 +111,7 @@ log "Writing the daily 200 DMA timer (${SERVICE}-dma)"
 # missed fetch once the server is back on. Manual run: sudo systemctl start ${SERVICE}-dma
 sudo tee /etc/systemd/system/${SERVICE}-dma.service >/dev/null <<EOF
 [Unit]
-Description=Lakshya daily 200 DMA refresh
+Description=Lakshya daily 200 DMA refresh and option-price sync
 After=network-online.target
 Wants=network-online.target
 
@@ -121,7 +121,7 @@ User=${APP_USER}
 WorkingDirectory=${APP_DIR}
 Environment=LAKSHYA_DATA_DIR=${APP_DIR}/data
 ExecStart=${APP_DIR}/.venv/bin/python -m core.dma_job
-TimeoutStartSec=20min
+TimeoutStartSec=40min
 EOF
 sudo tee /etc/systemd/system/${SERVICE}-dma.timer >/dev/null <<EOF
 [Unit]
