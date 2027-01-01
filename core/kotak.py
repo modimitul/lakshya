@@ -15,6 +15,12 @@ How it works
 - The chain carries no underlying price, so the spot saved with it is the one implied by its own call and
   put prices near the money (put-call parity) — strikes, premiums and spot then always agree.
 
+Live replies can differ from the documented shape (v3.36: servers answered without a chain in ``data``), so
+the chain is looked for under ``data``, inside a one-item ``data`` list, or at the top level; the expiry is sent
+back exactly as Kotak listed it; a reply with no chain is retried at Kotak's default width and, for the
+nearest expiry, with no expiry (Kotak then picks the nearest). When nothing works the error says what the
+reply contained (key names and sizes only), and the Scans page can show one stock's replies in full.
+
 Endpoints, parameters and response fields follow Kotak's official Python SDK (kotakneoapi 3.0.13:
 services/expiries.py, services/option_chain.py, settings.py) and its docs (market_data/expiries.md,
 option_chain.md). This module could not be run against Kotak from the build machine (no network
@@ -48,6 +54,8 @@ RETRIES = 3
 DEFAULT_COUNT = 60          # strikes each side of the money asked for; Kotak wants a multiple of 10
 FALLBACK_COUNT = 40         # Kotak's own default, used if a wider chain is refused
 MAX_UNREACHABLE = 3         # stop a run early when the server cannot reach Kotak at all
+MAX_NO_CHAIN = 5            # ...or when Kotak answers but sends no chain for this many stocks in a row
+STRIKE_RANGE = 4.0          # a chain whose middle strike is over 4x off the share price is not saved
 
 symbol_for = option_sync.symbol_for
 
@@ -58,6 +66,10 @@ class KotakError(RuntimeError):
 
 class KotakBadRequest(KotakError):
     """Kotak answered 400 (a parameter it didn't accept)."""
+
+
+class KotakNoChain(KotakError):
+    """Kotak answered (200) but the reply held no option chain."""
 
 
 # ------------------------------------------------------------------ token --
@@ -99,13 +111,18 @@ def _token() -> str:
 
 def record_sync(summary: dict) -> None:
     s = settings()
-    s["last_sync"] = {k: v for k, v in summary.items() if k in ("at", "ok", "failed", "months", "rows", "error")}
+    s["last_sync"] = {k: v for k, v in summary.items()
+                      if k in ("at", "ok", "failed", "months", "rows", "error", "stopped")}
     store.save_json(SHARED, SETTINGS_JSON, s)
 
 
 def _count() -> int:
+    """Strikes each side to ask for; 0 = leave it to Kotak (saved after a wide chain didn't work)."""
+    v = settings().get("count")
+    if v is None or v == "":
+        return DEFAULT_COUNT
     try:
-        return int(settings().get("count") or DEFAULT_COUNT)
+        return max(int(v), 0)
     except (TypeError, ValueError):
         return DEFAULT_COUNT
 
@@ -123,13 +140,38 @@ REFUSED = ("Kotak Neo refused the API token (expired, regenerated, or this serve
 
 def _message(payload) -> str:
     if isinstance(payload, dict):
-        for k in ("emsg", "errMsg", "message", "Message", "error", "Error", "stat"):
+        for k in ("emsg", "errMsg", "message", "Message", "msg", "desc", "description", "error", "Error",
+                  "fault", "stat"):
             v = payload.get(k)
             if isinstance(v, list) and v:
                 v = v[0].get("message", v[0]) if isinstance(v[0], dict) else v[0]
             if v:
                 return str(v)[:200]
     return ""
+
+
+def shape(obj, depth: int = 3) -> str:
+    """What a reply holds, as key names, types and sizes only (no values) — safe to show and to log.
+    e.g. {data: list[0], stat: str} or {data: {call: list[80], put: list[80], common_data: {…5}}}."""
+    if isinstance(obj, dict):
+        if depth <= 0:
+            return f"{{…{len(obj)}}}"
+        items = list(obj.items())
+        parts = [f"{k}: {shape(v, depth - 1)}" for k, v in items[:8]]
+        if len(items) > 8:
+            parts.append(f"+{len(items) - 8} more")
+        return "{" + ", ".join(parts) + "}"
+    if isinstance(obj, list):
+        if obj and depth > 0 and isinstance(obj[0], (dict, list)):
+            return f"list[{len(obj)}] of {shape(obj[0], depth)}"          # a list doesn't use up a level
+        return f"list[{len(obj)}]"
+    if obj is None:
+        return "null"
+    if isinstance(obj, bool):
+        return "bool"
+    if isinstance(obj, (int, float)):
+        return "number"
+    return "empty text" if obj == "" else "text"
 
 
 def _get(http, url: str, params: dict, token: str, quick: bool = False):
@@ -180,6 +222,11 @@ def _get(http, url: str, params: dict, token: str, quick: bool = False):
 # --------------------------------------------------------------- expiries --
 def parse_expiries(payload: dict) -> list[dt.date]:
     """Sorted expiry dates from an expiries response ({"expiries": ["YYYY-MM-DD", ...]})."""
+    return sorted(expiry_map(payload))
+
+
+def expiry_map(payload: dict) -> dict[dt.date, str]:
+    """{expiry date: the value exactly as Kotak listed it} — the chain call is sent that same value back."""
     raw = payload.get("expiries")
     if raw is None and isinstance(payload.get("data"), dict):
         raw = payload["data"].get("expiries")
@@ -188,18 +235,26 @@ def parse_expiries(payload: dict) -> list[dt.date]:
     if raw is None:
         msg = _message(payload)
         raise KotakError("Kotak Neo sent no expiry list" + (f": {msg}" if msg else "."))
-    out = set()
+    out: dict[dt.date, str] = {}
     for v in raw or []:
-        d = pd.to_datetime(v, errors="coerce", dayfirst=not str(v)[:4].isdigit())
+        if isinstance(v, dict):                       # tolerate [{"expiry": "..."}]
+            v = v.get("expiry") or v.get("expiryDt") or v.get("date")
+        if v is None:
+            continue
+        d = pd.to_datetime(str(v), errors="coerce", dayfirst=not str(v)[:4].isdigit())
         if pd.notna(d):
-            out.add(d.date())
-    return sorted(out)
+            out.setdefault(d.date(), str(v))
+    return dict(sorted(out.items()))
+
+
+def fetch_expiry_map(symbol: str, *, token: str | None = None, http=None, quick: bool = False) -> dict[dt.date, str]:
+    payload = _get(http, EXPIRIES_URL, {"exchange": EXCHANGE, "underlying": symbol, "instrument_type": "option"},
+                   token or _token(), quick=quick)
+    return expiry_map(payload)
 
 
 def fetch_expiries(symbol: str, *, token: str | None = None, http=None, quick: bool = False) -> list[dt.date]:
-    payload = _get(http, EXPIRIES_URL, {"exchange": EXCHANGE, "underlying": symbol, "instrument_type": "option"},
-                   token or _token(), quick=quick)
-    return parse_expiries(payload)
+    return sorted(fetch_expiry_map(symbol, token=token, http=http, quick=quick))
 
 
 # ------------------------------------------------------------------ chain --
@@ -227,13 +282,37 @@ def _price(quote: dict) -> float:
     return close
 
 
+def _is_chain(d) -> bool:
+    return isinstance(d, dict) and any(k in d for k in ("call", "put", "common_data"))
+
+
+def _chain_part(payload):
+    """The dict holding call / put / common_data: under "data" (documented), inside a one-item "data" list,
+    one level deeper ("data": {"data": …}), or at the top level."""
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data")
+    for cand in (data, data[0] if isinstance(data, list) and data else None,
+                 data.get("data") if isinstance(data, dict) else None, payload):
+        if _is_chain(cand):
+            return cand
+    return None
+
+
+def no_chain_reason(payload) -> str:
+    msg = _message(payload) if isinstance(payload, dict) else ""
+    held = shape(payload)
+    held = held if len(held) <= 240 else held[:237] + "…"
+    return ("Kotak Neo answered but sent no option chain"
+            + (f" — it said “{msg}”" if msg else "") + f" (reply: {held})")
+
+
 def parse_chain(payload: dict) -> tuple[pd.DataFrame, dict]:
     """(table in CHAIN_COLUMNS, info) from an option-chain response. info: lot, expiry, traded (strikes
     with a price today), strikes."""
-    data = payload.get("data")
-    if not isinstance(data, dict):
-        msg = _message(payload)
-        raise KotakError("Kotak Neo sent no option chain" + (f": {msg}" if msg else "."))
+    data = _chain_part(payload)
+    if data is None:
+        raise KotakNoChain(no_chain_reason(payload))
     common = data.get("common_data") or {}
     rows: dict[float, dict] = {}
     for side_key, pre, opt in (("call", "c", "CE"), ("put", "p", "PE")):
@@ -256,46 +335,97 @@ def parse_chain(payload: dict) -> tuple[pd.DataFrame, dict]:
     return t, info
 
 
+def chain_attempts(expiry: dt.date, raw_expiry: str | None = None, nearest: bool = False,
+                   count: int | None = None) -> list[tuple[str, dict]]:
+    """The requests tried in turn for one chain: [(label, params)]. First the wide chain (far strikes matter
+    for selling; count 0 saved = omit it), then Kotak's default width, then — only for the nearest expiry —
+    no expiry at all (Kotak then picks the nearest)."""
+    base = {"exchange": EXCHANGE, "expiry": raw_expiry or expiry.isoformat(), "instrument_type": "option"}
+    n = _count() if count is None else count
+    out = []
+    if n:
+        out.append((f"{n} strikes each side", {**base, "count": n}))
+    out.append(("Kotak's default width", dict(base)))
+    if nearest:
+        out.append(("nearest expiry, no date sent", {k: v for k, v in base.items() if k != "expiry"}))
+    return out
+
+
 def fetch_chain(symbol: str, expiry: dt.date, *, token: str | None = None, http=None, count: int | None = None,
-                quick: bool = False):
-    """(table, info) for one underlying and expiry. Asks for a wide chain (far out-of-the-money strikes
-    matter for selling) and falls back to Kotak's default width if the wider one is refused."""
+                quick: bool = False, raw_expiry: str | None = None, nearest: bool = False):
+    """(table, info) for one underlying and expiry, trying chain_attempts() in turn when Kotak refuses a
+    parameter (400) or answers without a chain. A width that had to be dropped is remembered."""
     token = token or _token()
-    n = count or _count()
-    params = {"exchange": EXCHANGE, "underlying": symbol, "expiry": expiry.isoformat(), "instrument_type": "option",
-              "count": n}
-    try:
-        return parse_chain(_get(http, CHAIN_URL, params, token, quick=quick))
-    except KotakBadRequest:
-        if n <= FALLBACK_COUNT:
-            raise
-        params["count"] = FALLBACK_COUNT
-        out = parse_chain(_get(http, CHAIN_URL, params, token, quick=quick))
-        _remember_count(FALLBACK_COUNT)
-        return out
+    attempts = chain_attempts(expiry, raw_expiry, nearest, count)
+    last: KotakError | None = None
+    for i, (label, params) in enumerate(attempts):
+        try:
+            table, info = parse_chain(_get(http, CHAIN_URL, {**params, "underlying": symbol}, token, quick=quick))
+        except (KotakBadRequest, KotakNoChain) as exc:
+            last = exc
+            continue
+        if "expiry" not in params and info.get("expiry") and info["expiry"] != expiry:
+            last = KotakNoChain(f"Kotak Neo's nearest chain is {info['expiry']:%d-%b-%Y}, not {expiry:%d-%b-%Y}")
+            continue
+        if i > 0 and "count" in attempts[0][1] and "count" not in params and count is None:
+            _remember_count(0)          # the wide chain never worked: stop asking for it
+        return table, info
+    raise last or KotakNoChain("Kotak Neo sent no option chain")
 
 
 # ------------------------------------------------------------------- sync --
+def _last_closes(stocks: list[str]) -> dict[str, float]:
+    """Latest close per stock from the saved price history (for the strike sanity check)."""
+    try:
+        h = store.load_frame(SHARED, "price_history")
+    except Exception:  # noqa: BLE001
+        return {}
+    if h is None or h.empty or not {"stock", "close"} <= set(h.columns):
+        return {}
+    want = {str(x).strip().upper() for x in stocks}
+    h = h[h["stock"].astype(str).str.upper().isin(want)]
+    if "date" in h.columns:
+        h = h.sort_values("date")
+    last = pd.to_numeric(h.groupby(h["stock"].astype(str).str.upper())["close"].last(), errors="coerce")
+    return {k: float(v) for k, v in last.items() if v == v and v > 0}
+
+
+def strikes_off(table: pd.DataFrame, ref: float | None) -> str:
+    """'' when the chain's strikes sit around the share price; else why not (e.g. strikes in paise)."""
+    if not ref or table.empty:
+        return ""
+    mid = float(table["strike"].median())
+    if ref / STRIKE_RANGE <= mid <= ref * STRIKE_RANGE:
+        return ""
+    return (f"strikes {table['strike'].min():,.0f}–{table['strike'].max():,.0f} don't match the share price "
+            f"₹{ref:,.0f} — not saved")
+
+
 def sync(stocks: list[str], months: list[dt.date], *, stock_list: pd.DataFrame | None = None, http=None,
          pause: float = 0.15, dry_run: bool = False, today: dt.date | None = None, progress=None,
          quick: bool = False, record: bool = True) -> dict:
     """Fetch every stock's option chain for each month and save it (replacing earlier rows for the same
-    stock and month, whatever their source). Returns {ok, failed, rows, months, at}.
+    stock and month, whatever their source). Returns {ok, failed, rows, months, at[, stopped]}.
     quick = one try per call with a short timeout (someone waiting on the page); record = keep this run as
-    the "last sync" shown on the Scans page (off for a single stock fetched on demand)."""
+    the "last sync" shown on the Scans page (off for a single stock fetched on demand).
+    Stops early (reason in "stopped") when Kotak answers without a chain for MAX_NO_CHAIN stocks in a row
+    before any chain worked — the rest would fail the same way."""
     token = _token()
     now = pd.Timestamp.now()
     today = today or now.date()
     frames, ok, failed = [], [], {}
+    stopped = ""
+    refs = _last_closes(stocks)
     n_jobs = max(len(stocks) * len(months), 1)
     step = 0
     unreachable = 0                     # stocks in a row that couldn't connect at all
+    no_chain = 0                        # stocks in a row where Kotak answered without a chain
     for stock in stocks:
         sym = symbol_for(stock, stock_list)
         if progress:
             progress(step, n_jobs, stock)
         try:
-            exps = fetch_expiries(sym, token=token, http=http, quick=quick)
+            emap = fetch_expiry_map(sym, token=token, http=http, quick=quick)
         except KotakError as exc:
             if str(exc) == REFUSED:
                 raise
@@ -310,10 +440,12 @@ def sync(stocks: list[str], months: list[dt.date], *, stock_list: pd.DataFrame |
         unreachable = 0
         if pause:
             time.sleep(pause)
+        exps = sorted(emap)
         if not exps:
             failed[str(stock)] = f"{sym} has no options listed on Kotak Neo"
             step += len(months)
             continue
+        stock_no_chain = False
         for month in months:
             step += 1
             label = f"{stock} {month:%b}"
@@ -322,17 +454,23 @@ def sync(stocks: list[str], months: list[dt.date], *, stock_list: pd.DataFrame |
                 failed[label] = f"No {month:%b-%Y} contract listed"
                 continue
             try:
-                table, info = fetch_chain(sym, le, token=token, http=http, quick=quick)
+                table, info = fetch_chain(sym, le, token=token, http=http, quick=quick, raw_expiry=emap.get(le),
+                                          nearest=le == exps[0])
             except KotakError as exc:
                 if str(exc) == REFUSED:
                     raise
                 failed[label] = str(exc)
+                stock_no_chain = stock_no_chain or isinstance(exc, KotakNoChain)
                 continue
             finally:
                 if pause:
                     time.sleep(pause)
             if table.empty or info["traded"] == 0:
                 failed[label] = "Kotak Neo returned no strikes" if table.empty else "No strike traded today"
+                continue
+            off = strikes_off(table, refs.get(str(stock).strip().upper()))
+            if off:
+                failed[label] = off
                 continue
             table.insert(0, "stock", str(stock).strip().upper())
             table.insert(1, "expiry", pd.Timestamp(month))
@@ -346,6 +484,11 @@ def sync(stocks: list[str], months: list[dt.date], *, stock_list: pd.DataFrame |
             table["lot"] = info["lot"]
             frames.append(table)
             ok.append(label)
+        no_chain = no_chain + 1 if stock_no_chain and not ok else 0
+        if no_chain >= MAX_NO_CHAIN and not ok and len(stocks) > no_chain:
+            stopped = (f"Stopped after {no_chain} stocks in a row: Kotak Neo answered but sent no option chain. "
+                       "The rest would fail the same way — use **Check one stock** below to see Kotak's reply.")
+            break
     rows = sum(len(f) for f in frames)
     if frames and not dry_run:
         option_sync.save_chains(frames, today)
@@ -354,30 +497,130 @@ def sync(stocks: list[str], months: list[dt.date], *, stock_list: pd.DataFrame |
         _lots.remember_many({f["stock"].iloc[0]: f["lot"].iloc[0] for f in frames if "lot" in f.columns}, SOURCE)
     summary = {"ok": ok, "failed": failed, "rows": rows, "months": [x.isoformat() for x in months],
                "at": now.isoformat()}
+    if stopped:
+        summary["stopped"] = stopped
     if not dry_run and record:
         record_sync(summary)
     return summary
 
 
 def test_connection(http=None) -> str:
-    """One real pair of calls (NIFTY: expiries, then next month's chain). Returns a short message."""
+    """One real pair of calls (NIFTY: expiries, then the current month's chain). Returns a short message."""
     from . import expiry as _exp
 
     token = _token()
-    exps = fetch_expiries("NIFTY", token=token, http=http)
+    emap = fetch_expiry_map("NIFTY", token=token, http=http)
+    exps = sorted(emap)
     if not exps:
         raise KotakError("Kotak Neo listed no NIFTY expiries.")
     today = pd.Timestamp.now().date()
     le = None
-    for m in _exp.default_months(today) + [_exp.upcoming_expiries(today, 1)[0]]:
+    for m in _exp.sync_months(today):
         le = option_sync.month_contract(exps, m)
         if le:
             break
     le = le or exps[0]
-    table, info = fetch_chain("NIFTY", le, token=token, http=http)
+    table, info = fetch_chain("NIFTY", le, token=token, http=http, raw_expiry=emap.get(le), nearest=le == exps[0])
     return (f"Connected — NIFTY {le:%d-%b-%Y}: {info['strikes']} strikes, {info['traded']} with a price today"
             + (f", lot {info['lot']:,.0f}" if info["lot"] == info["lot"] else "") + ".")
 
 
+# -------------------------------------------------------------- diagnosis --
+EXCERPT = 1500
+
+
+def _redact(text: str, token: str) -> str:
+    return text.replace(token, "<TOKEN>") if token else text
+
+
+def _raw(http, url: str, params: dict, token: str) -> tuple:
+    """One GET, no retries, nothing raised: (status or None, JSON body or None, text excerpt)."""
+    import json
+
+    import requests
+
+    http = http or requests
+    headers = {"Authorization": token, "Content-Type": "application/x-www-form-urlencoded"}
+    try:
+        r = http.get(url, params=params, headers=headers, timeout=TIMEOUT)
+    except Exception as exc:  # noqa: BLE001
+        return None, None, f"couldn't connect ({type(exc).__name__})"
+    code = getattr(r, "status_code", None)
+    try:
+        body = r.json()
+    except Exception:  # noqa: BLE001
+        body = None
+    if body is None:
+        text = str(getattr(r, "text", "") or "")
+    else:
+        text = json.dumps(body, default=str, ensure_ascii=False)
+    return code, body, _redact(text, token)[:EXCERPT]
+
+
+def diagnose(stock: str, month: dt.date, *, stock_list: pd.DataFrame | None = None, http=None) -> list[dict]:
+    """Kotak's real replies for one stock and month, step by step, for the person to read (or screenshot):
+    each step = {call, sent (parameters, never the token), status, reply (shape), result, excerpt}.
+    Nothing is saved."""
+    import json
+
+    token = _token()
+    sym = symbol_for(stock, stock_list)
+    steps: list[dict] = []
+    p = {"exchange": EXCHANGE, "underlying": sym, "instrument_type": "option"}
+    code, body, text = _raw(http, EXPIRIES_URL, p, token)
+    emap: dict = {}
+    if isinstance(body, dict):
+        try:
+            emap = expiry_map(body)
+            result = (f"{len(emap)} expiries listed: " + ", ".join(list(emap.values())[:8])
+                      + (" …" if len(emap) > 8 else "")) if emap else "no expiries listed"
+        except KotakError as exc:
+            result = str(exc)
+    else:
+        result = text[:160] or "no reply"
+    steps.append({"call": "Expiry list", "sent": p, "status": code,
+                  "reply": shape(body) if body is not None else "not JSON", "result": result, "excerpt": text})
+    exps = sorted(emap)
+    if not exps:
+        return steps
+    le = option_sync.month_contract(exps, month)
+    if le is None:
+        steps.append({"call": "Option chain", "sent": {}, "status": None, "reply": "",
+                      "result": f"No {month:%b-%Y} contract in Kotak's list — nothing to ask for.", "excerpt": ""})
+        return steps
+    ref = _last_closes([stock]).get(str(stock).strip().upper())
+    for label, params in chain_attempts(le, emap.get(le), nearest=le == exps[0], count=DEFAULT_COUNT):
+        sent = {**params, "underlying": sym}
+        code, body, text = _raw(http, CHAIN_URL, sent, token)
+        step = {"call": f"Option chain · {label}", "sent": sent, "status": code,
+                "reply": shape(body) if body is not None else "not JSON", "result": "", "excerpt": text}
+        steps.append(step)
+        if code != 200 or not isinstance(body, dict):
+            msg = _message(body) if isinstance(body, dict) else ""
+            step["result"] = f"HTTP {code}" + (f": {msg}" if msg else "") if code else text
+            continue
+        try:
+            table, info = parse_chain(body)
+        except KotakError as exc:
+            step["result"] = str(exc)
+            continue
+        part = _chain_part(body) or {}
+        first = next((x for x in (part.get("call") or part.get("put") or []) if isinstance(x, dict)), None)
+        if first is not None:
+            step["excerpt"] = _redact("first strike as sent: " + json.dumps(first, default=str,
+                                                                          ensure_ascii=False), token)[:EXCERPT]
+        rng = f" ({table['strike'].min():,.0f}–{table['strike'].max():,.0f})" if len(table) else ""
+        step["result"] = (f"✅ {info['strikes']} strikes{rng}, {info['traded']} with a price today"
+                          + (f", lot {info['lot']:,.0f}" if info["lot"] == info["lot"] else "")
+                          + (f", expiry {info['expiry']:%d-%b-%Y}" if info.get("expiry") else ""))
+        off = strikes_off(table, ref)
+        if off:
+            step["result"] += f" — but {off}"
+        if len(table) and not off:
+            break
+    return steps
+
+
 __all__ = ["save_token", "clear_token", "has_token", "settings", "sync", "test_connection", "parse_chain",
-           "parse_expiries", "fetch_chain", "fetch_expiries", "KotakError", "SOURCE"]
+           "parse_expiries", "expiry_map", "fetch_chain", "fetch_expiries", "fetch_expiry_map", "diagnose", "shape",
+           "KotakError", "KotakNoChain", "SOURCE"]

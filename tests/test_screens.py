@@ -2295,9 +2295,9 @@ def test_v325_option_scan_editable_strike_premium_and_filters(monkeypatch):
     at.run()
     assert not at.exception, [e.value for e in at.exception]
     today = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
-    nxt = ex.next_month_expiry(today)
+    nxt = ex.current_month_expiry(today)
     after = ex.monthly_expiry(nxt.year + (nxt.month == 12), nxt.month % 12 + 1)
-    assert at.selectbox(key="scan_month").value == nxt.isoformat()                          # next month by default
+    assert at.selectbox(key="scan_month").value == nxt.isoformat()                          # the current month by default
     assert after.isoformat() in at.selectbox(key="scan_month").options or True
     # REDCO trades ~11% below its high, so the default 20% lifetime-high filter leaves it out
     sk = next(f.value for f in at.dataframe if "Why" in f.value.columns and "REDCO" in set(f.value["Stock"]))
@@ -2431,7 +2431,7 @@ def test_v328_scan_uses_saved_nse_prices(monkeypatch):
     at.number_input(key="os_ath_drop").set_value(0)
     at.run()
     today = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
-    nxt = ex.next_month_expiry(today)
+    nxt = ex.current_month_expiry(today)
     ed = next(e for e in at.get("data_editor") if "Premium" in e.value.columns)
     assert _scan_row(ed, "REDCO", nxt)["Numbers from"] == "Model estimate"
     assert _scan_row(ed, "REDCO", nxt)["Bid / Ask"] == "—"
@@ -2495,7 +2495,7 @@ def test_v329_valuation_tables_and_strikes_everywhere(monkeypatch):
     at.run()
     assert not at.exception, [e.value for e in at.exception]
     today = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
-    nxt = ex.next_month_expiry(today)
+    nxt = ex.current_month_expiry(today)
     after = ex.monthly_expiry(nxt.year + (nxt.month == 12), nxt.month % 12 + 1)
     jan_col = feb_col = "Strikes"            # v3.32: one Strikes column, for the month picked at the top
     # the 200 DMA put tables carry the strategy and the strikes for F&O stocks
@@ -2572,7 +2572,7 @@ def test_v330_upstox_panel_and_synced_prices_in_scan(monkeypatch):
     assert upstox.has_token()
     assert any("Daily Upstox sync — on" in e.label for e in at.expander)
     today = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
-    nxt = ex.next_month_expiry(today)
+    nxt = ex.current_month_expiry(today)
     seen = {}
 
     def fake_sync(names, months, **kw):
@@ -2641,7 +2641,7 @@ def test_v330_kotak_panel_and_synced_prices_in_scan(monkeypatch):
     assert kotak.has_token()
     assert any("Daily Kotak Neo sync — on · not synced yet" in e.label for e in at.expander)
     today = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
-    nxt = ex.next_month_expiry(today)
+    nxt = ex.current_month_expiry(today)
     seen = {}
 
     def fake_sync(names, months, **kw):
@@ -2699,7 +2699,7 @@ def test_v331_scan_shows_reward_risk_per_lot_and_can_hide_poor_spreads(monkeypat
 
     monkeypatch.setattr(osc, "scan_stock", fake_scan)
     today = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
-    nxt = ex.next_month_expiry(today)
+    nxt = ex.current_month_expiry(today)
     strikes = np.arange(100.0, 141.0, 5.0)
     store.save_frame("_shared", "option_chain", pd.DataFrame({
         "stock": "REDCO", "expiry": pd.Timestamp(nxt), "strike": strikes,
@@ -2808,7 +2808,7 @@ def test_v332_month_dropdown_stock_search_and_strategy_builder(monkeypatch):
     at.run()
     assert not at.exception, [e.value for e in at.exception]
     today = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
-    nxt = ex.next_month_expiry(today)
+    nxt = ex.current_month_expiry(today)
     assert at.selectbox(key="scan_month").value == nxt.isoformat()
     assert at.selectbox(key="scan_stock").value == "All stocks"
     assert not any("Strategy" == s.label for s in at.selectbox)              # no builder for All stocks
@@ -3008,7 +3008,7 @@ def test_v334_100pct_sells_the_last_strike_and_last_strikes_are_shown(monkeypatc
 
     monkeypatch.setattr(osc, "scan_stock", fake_scan)
     today = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
-    nxt = ex.next_month_expiry(today)
+    nxt = ex.current_month_expiry(today)
     strikes = np.arange(95.0, 181.0, 5.0)
     puts = [np.nan, 0.10, 0.20, 0.35, 0.60, 1.05, 1.80, 3.00, 4.80, 7.20] + [np.nan] * (len(strikes) - 10)
     calls = [np.nan] * 12 + [6.0, 3.5, 1.9, 0.9, 0.4, np.nan]
@@ -3063,7 +3063,7 @@ def test_v335_type_the_last_strikes_when_kotak_has_none(monkeypatch):
     st.cache_data.clear()
     _v323_setup(monkeypatch)
     monkeypatch.setattr(osc, "scan_stock", _v335_fake_scan)
-    nxt = ex.next_month_expiry(dt.datetime.now(ZoneInfo("Asia/Kolkata")).date())
+    nxt = ex.current_month_expiry(dt.datetime.now(ZoneInfo("Asia/Kolkata")).date())
     at = app("screens/scans.py")
     next(b for b in at.button if b.key == "dma_fetch_now").click()
     at.run()
@@ -3121,7 +3121,7 @@ def test_v335_kotak_is_asked_for_the_chain_when_a_stock_is_opened(monkeypatch):
     st.cache_data.clear()
     store = _v323_setup(monkeypatch)
     monkeypatch.setattr(osc, "scan_stock", _v335_fake_scan)
-    nxt = ex.next_month_expiry(dt.datetime.now(ZoneInfo("Asia/Kolkata")).date())
+    nxt = ex.current_month_expiry(dt.datetime.now(ZoneInfo("Asia/Kolkata")).date())
     kotak.save_token("k" * 36)
     asked = []
     answer = {"ok": False}
@@ -3163,3 +3163,118 @@ def test_v335_kotak_is_asked_for_the_chain_when_a_stock_is_opened(monkeypatch):
     cards = {m.label: m for m in at.metric}
     assert cards["Last put strike"].value == "₹100" and cards["Last call strike"].value == "₹175"
     assert at.number_input(key="sb_lot_REDCO").value == 500              # the lot came with the chain
+
+
+# ------------------------------------------------------------------ v3.36 --
+def test_v336_backup_page_prepares_a_locked_download():
+    import pandas as pd
+
+    from core import backup, store
+
+    store.save_users([{"slug": "owner", "name": "Owner"}])
+    store.save_frame("owner", "trades", pd.DataFrame({"stock": ["RELIANCE"]}))
+    at = app("screens/backup.py")
+    assert [t.value for t in at.title] == ["Backup & restore"]
+    assert [s.value for s in at.subheader] == ["1 · Download a backup to your laptop", "2 · Restore from a backup",
+                                               "3 · Undo a restore"]
+    pw = [t for t in at.text_input if t.label in ("Passphrase", "Repeat the passphrase")]
+    assert all(t.proto.type == t.proto.PASSWORD for t in pw)
+    pw[0].set_value("short")
+    pw[1].set_value("short")
+    by_label(at.button, "Prepare backup").click().run()
+    assert any("at least 8 characters" in e.value for e in at.error)
+    assert not at.get("download_button")
+    pw = [t for t in at.text_input if t.label in ("Passphrase", "Repeat the passphrase")]
+    pw[0].set_value("a long passphrase")
+    pw[1].set_value("a long passphrase")
+    by_label(at.button, "Prepare backup").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any(s.value.startswith("Ready: **lakshya-backup-") and "1 login(s)" in s.value for s in at.success)
+    assert at.get("download_button")
+    ready = at.session_state["backup_ready"]
+    assert ready["name"].endswith(".lakshya-backup")
+    assert backup.open_backup(ready["data"], "a long passphrase").summary["logins"] == ["Owner"]
+    assert any("If the server itself is lost" in e.label for e in at.expander)
+
+
+def test_v336_backup_page_is_for_the_administrator_only(monkeypatch):
+    monkeypatch.setenv("APP_PASSWORD", "secret")
+    from core import store
+    from core.crypto import hash_password
+
+    store.save_users(store.add_user(store.load_users(), "Rohan"))
+    store.set_user_fields("rohan", password_hash=hash_password("rohanpw"))
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=90)
+    at.run()
+    by_label(at.text_input, "Username").set_value("Rohan")
+    [w for w in at.text_input if w.label == "Password"][0].set_value("rohanpw")
+    by_label(at.button, "Login").click().run()
+    assert at.session_state["signed_in_as"] == "rohan"
+    with pytest.raises(ValueError, match="Could not find a navigation page"):
+        at.switch_page("screens/backup.py")                       # not in a non-administrator's menu at all
+    page = AppTest.from_file(str(ROOT / "screens" / "backup.py"), default_timeout=60)   # and the page refuses too
+    page.session_state["authed"] = True
+    page.session_state["signed_in_as"] = "rohan"
+    page.run()
+    assert any("Only the administrator" in i.value for i in page.info)
+    assert not [t for t in page.text_input if t.label == "Passphrase"]
+
+
+def test_v336_after_restore_signs_out_and_shows_the_message_on_login(monkeypatch):
+    monkeypatch.setenv("APP_PASSWORD", "secret")
+    from core import state
+
+    at = AppTest.from_function(lambda: None)
+    at.run()
+
+    def page():
+        import streamlit as st
+
+        from core import state as s
+
+        st.session_state.update(authed=True, signed_in_as="admin", user="admin", data={"x": 1})
+        s.after_restore("Restored the backup.")
+
+    at = AppTest.from_function(page)
+    at.run()
+    assert "authed" not in at.session_state and "data" not in at.session_state
+    assert at.session_state["login_flash"] == "Restored the backup. Log in with a login from the backup."
+    assert state.after_restore
+
+
+def test_v336_check_one_stock_shows_kotaks_replies(monkeypatch):
+    import streamlit as st
+
+    from core import kotak, lots
+
+    st.cache_data.clear()
+    _v323_setup(monkeypatch)
+    kotak.save_token("k" * 36)
+    seen = {}
+
+    def fake_diagnose(stock, month, stock_list=None, http=None):
+        seen.update(stock=stock, month=month)
+        return [{"call": "Expiry list", "sent": {"exchange": "nse_fo", "underlying": stock}, "status": 200,
+                 "reply": "{expiries: list[3]}", "result": "3 expiries listed: 2027-01-25, 2027-02-23, 2027-03-30",
+                 "excerpt": '{"expiries": ["2027-01-25"]}'},
+                {"call": "Option chain · 60 strikes each side", "sent": {"expiry": "2027-01-25", "count": 60},
+                 "status": 200, "reply": "{data: list[0]}",
+                 "result": "Kotak Neo answered but sent no option chain (reply: {data: list[0]})",
+                 "excerpt": '{"data": []}'}]
+
+    monkeypatch.setattr(kotak, "diagnose", fake_diagnose)
+    monkeypatch.setattr(kotak, "sync", lambda stocks, months, **kw: {"ok": [], "failed": {}, "rows": 0})   # no network
+    monkeypatch.setattr(lots, "from_kotak", lambda *a, **k: float("nan"))
+    at = app("screens/scans.py")
+    next(b for b in at.button if b.key == "dma_fetch_now").click()
+    at.run()
+    assert any("Check one stock" in e.label for e in at.expander)
+    at.selectbox(key="kotak_diag_stock").set_value("REDCO")
+    next(b for b in at.button if b.key == "kotak_diag_go").click()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert seen["stock"] == "REDCO"
+    md = " ".join(m.value for m in at.markdown)
+    assert "✅ **1. Expiry list** — HTTP 200" in md and "⚠️ **2. Option chain · 60 strikes each side** — HTTP 200" in md
+    assert any('{"data": []}' in c.value for c in at.code)
+    assert any("Reply held: `{data: list[0]}`" in c.value for c in at.caption)

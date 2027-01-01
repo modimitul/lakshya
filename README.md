@@ -116,10 +116,10 @@ All data lives in one SQL database. By default that is a SQLite file,
 each keyed by owner. Writes are transactional; a save replaces that owner's
 rows atomically.
 
-**Backup:** copy `data/lakshya.db` (plus `lakshya.db-wal` if present), or for a
-consistent copy while the app is running:
-`sqlite3 data/lakshya.db ".backup /home/ubuntu/lakshya-backup.db"`
-(`sudo apt install sqlite3` once). A Lightsail snapshot also covers it.
+**Backup:** use **Settings → Backup & restore** (administrator): it downloads one passphrase-locked file
+with the database and its key, and restores it on this or a new server (see v3.36 below). The database alone
+is useless without `data/.secret.key`. On the server, `bash deploy/backup-lakshya.sh` keeps dated copies in
+`~/lakshya-backups`, and a Lightsail snapshot covers the whole disk — but both are lost with the server.
 
 **MariaDB / MySQL instead of SQLite:** create an empty database, then set
 `LAKSHYA_DB_URL=mysql+pymysql://user:password@host/lakshya` in the service
@@ -177,6 +177,36 @@ Opens at http://localhost:8501.
 pip install -r requirements-dev.txt
 pytest -q
 ```
+
+## What's new in v3.36
+
+- **Month to deploy defaults to the current month** (the nearest monthly expiry still live — after its
+  expiry day, next month). The daily option-price sync and **Sync now** fetch all three listed monthly
+  contracts: this month, next month and the one after.
+- **Kotak Neo "sent no option chain" fixed and explained.** Kotak's expiry list was working but its
+  option-chain replies didn't match the documented shape. Lakshya now:
+  - finds the chain under `data`, inside a one-item `data` list, or at the top level of the reply;
+  - sends the expiry back exactly as Kotak listed it;
+  - when a reply has no chain, asks again at Kotak's default width (remembered if that works) and, for the
+    nearest expiry, with no date;
+  - says what the reply held (key names and sizes only, e.g. `{data: list[0]}`) in the "Why" column and
+    the builder;
+  - stops a run after 5 stocks in a row get no chain, so it doesn't make hundreds of useless calls;
+  - never saves a chain whose strikes don't match the share price (e.g. strikes sent in paise).
+- **🔍 Check one stock** (Scans → 🔄 Daily sync → Kotak Neo): shows Kotak's real replies for one stock and
+  month, step by step: what was sent (never the token), the HTTP status, what the reply held, and a short
+  excerpt. Nothing is saved. A screenshot is enough to pin down a remaining mismatch.
+- **Backup & restore** (Settings, below User management; administrator only):
+  - **Download a backup** of the whole environment to your laptop: every login, book, setting, the stock
+    list, synced prices and the broker token, plus the encryption key. The file is locked with your
+    passphrase (scrypt + AES-256-GCM); without the passphrase it can't be opened or recovered.
+  - **Restore**: upload the file and its passphrase. Lakshya checks every part first (passphrase,
+    checksums, SQLite integrity, the tables, that the key reads the data), shows what's inside, and
+    restores only after you confirm. A copy of the current data is kept on the server first (newest 5).
+  - **Undo** puts that copy back.
+  - **Steps for a crashed server** are on the page: new Lightsail instance → usual setup → restore in the
+    app or with `bash ~/lakshya/deploy/restore-lakshya.sh <file>` (has `--check` for a dry run).
+  - Command line: `python -m core.backup make|check|restore <file>`.
 
 ## What's new in v3.35
 

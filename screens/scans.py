@@ -166,10 +166,18 @@ def _ath_info(names, market: pd.DataFrame, history: pd.DataFrame) -> dict:
 
 
 def _default_months(today) -> list:
-    """Next month and the month after (in December: January and February)."""
+    """The current-month contract and the next one (after this month's expiry day: next month and the
+    month after)."""
     from core import expiry as _exp
 
-    return _exp.default_months(today)
+    return _exp.upcoming_expiries(today, 2)
+
+
+def _sync_months(today) -> list:
+    """The three monthly contracts NSE lists (current, next, far) — what Sync now fetches."""
+    from core import expiry as _exp
+
+    return _exp.sync_months(today)
 
 
 def _month_choices(today) -> list:
@@ -179,13 +187,13 @@ def _month_choices(today) -> list:
 
 
 def _scan_months(today) -> list:
-    """The expiry months picked in the option-selling scan (default: next month and the month after)."""
+    """The expiry month picked in the option-selling scan (default: the current-month contract)."""
     import datetime as _dt
 
     got = st.session_state.get("scan_months")
     if got:
         return [_dt.date.fromisoformat(x) for x in got]
-    return _default_months(today)
+    return _default_months(today)[:1]
 
 
 CHAIN_FRAME = "option_chain"
@@ -247,7 +255,8 @@ def _read_chain_file(data: bytes, name: str) -> dict:
 
 _KOTAK_ABOUT = (
     "Every weekday evening (after the 200 DMA fetch) the server reads each F&O stock's option chain from Kotak Neo "
-    "for the next two expiry months, so strikes and premiums in every scan are the market's. It uses only your "
+    "for the three listed expiry months (this month, next, and the one after), so strikes and premiums in every "
+    "scan are the market's. It uses only your "
     "Kotak Neo **Trade API token**: Kotak's market-data calls need no daily authenticator code or MPIN, and "
     "Lakshya never asks for them — so it cannot place orders. Kotak gives the last traded price of each strike "
     "(no bid/ask); a strike that hasn't traded today is left blank so an old price is never used. Press "
@@ -259,7 +268,7 @@ _KOTAK_SETUP = (
     "Trade API page and try again.")
 _UPSTOX_ABOUT = (
     "Every weekday evening (after the 200 DMA fetch) the server reads each F&O stock's option chain from Upstox "
-    "for the next two expiry months. It uses Upstox's free **Analytics Token**: read-only (it cannot place "
+    "for the three listed expiry months. It uses Upstox's free **Analytics Token**: read-only (it cannot place "
     "orders), valid for one year, no daily login. Gives last traded price, bid, ask and IV. Used only when no "
     "Kotak Neo token is saved.")
 _UPSTOX_SETUP = (
@@ -288,6 +297,8 @@ def _provider_panel(mod, key: str, name: str, err, about: str, setup: str, label
             else:
                 st.caption(f"Last sync: **{len(ok)}** chain(s), {last.get('rows', 0):,} strike rows"
                            + (f" · {len(failed)} not found" if failed else "") + ".")
+                if last.get("stopped"):
+                    st.warning(last["stopped"])
             if failed:
                 plain_table(pd.DataFrame({"Stock · month": list(failed), "Why": list(failed.values())}),
                             key=f"tbl_{key}_failed")
@@ -315,6 +326,8 @@ def _provider_panel(mod, key: str, name: str, err, about: str, setup: str, label
                 st.success(mod.test_connection())
             except err as exc:
                 st.error(str(exc))
+        if hasattr(mod, "diagnose"):
+            _diagnose_panel(mod, key, name, err, names, months, stock_list)
     if not state.is_admin():
         if not has:
             st.info(f"Ask the administrator to set up the {name} token.")
@@ -334,6 +347,54 @@ def _provider_panel(mod, key: str, name: str, err, about: str, setup: str, label
         mod.clear_token()
         st.session_state["investbook_flash"] = f"{name} token removed."
         st.rerun()
+
+
+def _diagnose_panel(mod, key: str, name: str, err, names: list, months: list, stock_list) -> None:
+    """🔍 Check one stock: the broker's real replies for one stock and month, shown as they came (key names,
+    sizes and a short excerpt; never the token). Nothing is saved."""
+    import json as _json
+
+    with st.expander("🔍 Check one stock — see exactly what Kotak Neo sends back", expanded=False):
+        st.caption("For when the sync says a chain wasn't found. Asks Kotak Neo for one stock's expiry list and "
+                   "option chain (the same calls the sync makes, plus the fallbacks) and shows each reply. "
+                   "Nothing is saved, and the token is never shown. A screenshot of this is enough to pin down "
+                   "what's wrong.")
+        if not names:
+            st.info("No F&O stocks to check.")
+            return
+        pick = st.session_state.get("scan_stock")
+        if pick in names and pick != st.session_state.get(f"{key}_diag_follow"):
+            st.session_state[f"{key}_diag_stock"] = pick       # follow the stock picked below, until changed here
+            st.session_state[f"{key}_diag_follow"] = pick
+        c1, c2, c3 = st.columns([2, 2, 1])
+        stock = c1.selectbox("Stock", names, key=f"{key}_diag_stock")
+        ms = sorted(months)
+        month = c2.selectbox("Month", ms, index=0, key=f"{key}_diag_month", format_func=lambda m: f"{m:%b-%Y}")
+        c3.markdown("<div style='height:1.75rem'></div>", unsafe_allow_html=True)
+        if c3.button("Check", key=f"{key}_diag_go", type="primary", width="stretch"):
+            try:
+                with st.spinner(f"Asking {name} about {stock} {month:%b-%Y}…"):
+                    st.session_state[f"{key}_diag"] = {"stock": stock, "month": month.isoformat(),
+                                                       "steps": mod.diagnose(stock, month, stock_list=stock_list)}
+            except err as exc:
+                st.session_state[f"{key}_diag"] = {"stock": stock, "month": month.isoformat(), "error": str(exc)}
+        got = st.session_state.get(f"{key}_diag")
+        if not got:
+            return
+        st.markdown(f"**{got['stock']} · {pd.Timestamp(got['month']):%b-%Y}** — checked just now")
+        if got.get("error"):
+            st.error(got["error"])
+            return
+        for i, stp in enumerate(got["steps"], 1):
+            status = stp.get("status")
+            ok = str(stp.get("result", "")).startswith("✅") or (i == 1 and status == 200 and "listed:" in
+                                                                  str(stp.get("result", "")))
+            icon = "✅" if ok else ("⚠️" if status == 200 else "❌")
+            st.markdown(f"{icon} **{i}. {stp['call']}** — HTTP {status if status is not None else '—'}")
+            st.caption(f"Sent: `{_json.dumps(stp.get('sent') or {}, ensure_ascii=False)}`  \n"
+                       f"Reply held: `{stp.get('reply') or '—'}`  \nResult: {str(stp.get('result', '')).lstrip('✅ ')}")
+            if stp.get("excerpt"):
+                st.code(stp["excerpt"], language="json", wrap_lines=True)
 
 
 def _price_sync_section(names: list, months: list, stock_list) -> None:
@@ -542,14 +603,15 @@ def _fetch_chain_now(prov, stock: str, expiry, today) -> str:
         return _plain(str(exc), name)
     if res.get("ok"):
         return ""
-    return "; ".join(_plain(str(v), name) for v in (res.get("failed") or {}).values())[:200] or "no strikes came back"
+    why = list(dict.fromkeys(_plain(str(v), name) for v in (res.get("failed") or {}).values()))
+    return "; ".join(why)[:260] or "no strikes came back"
 
 
 def _plain(msg: str, name: str) -> str:
     """A broker error in plain words (network details left out)."""
     if msg.startswith("Couldn't reach"):
         return f"couldn't reach {name} (network, or {name} not answering)"
-    return msg[:160]
+    return msg[:220]
 
 
 def _lot_typed(stock: str, key: str) -> None:
@@ -674,8 +736,10 @@ def _strategy_builder(stock: str, expiry, *, history: pd.DataFrame, market: pd.D
                        "Type them below from your broker.")
         else:
             pname = getattr(prov, "SOURCE", "Upstox")
-            m1.caption(f"{pname} had no prices for {stock} {expiry:%b-%Y}" + (f" — {why}" if why else "")
-                       + ". Type the last strikes below, or try again.")
+            m1.caption(f"{pname} had no prices for {stock} {expiry:%b-%Y}" + (f" — {why.rstrip('. ')}" if why else "")
+                       + ". Type the last strikes below, or try again"
+                       + (" (🔄 Daily sync box above → **Check one stock** shows Kotak's full reply)."
+                          if pname == "Kotak Neo" else "."))
             if m2.button(f"🔄 Fetch from {pname} again", key=f"chain_retry_{ckey}", width="stretch"):
                 chain_tried.pop(ckey, None)
                 st.rerun()
@@ -911,8 +975,8 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                           format_func=lambda v: _exp.label(_dt.date.fromisoformat(v), today),
                           help="The expiry month to sell in — every scan and strike on this page follows it. NSE "
                                "monthly options expire on the last Tuesday (the trading day before, if that is a "
-                               "holiday). Next month is the default; a later month pays more premium for the same "
-                               "distance.")
+                               "holiday). The current month is the default (after its expiry day, next month); a "
+                               "later month pays more premium for the same distance.")
     expiry = _dt.date.fromisoformat(picked)
     months = [expiry]
     st.session_state["scan_months"] = [expiry.isoformat()]
@@ -994,7 +1058,7 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
         v = pd.to_numeric(v, errors="coerce")
         return f"{v:.{d}f}%" if pd.notna(v) else ""
 
-    _price_sync_section(sorted(set(names)), sorted(set(_default_months(today)) | {expiry}), stock_list)
+    _price_sync_section(sorted(set(names)), sorted(set(_sync_months(today)) | {expiry}), stock_list)
     _chain_section(sorted(set(names)), sorted(set(exps) | set(months)), expiry, today, stock_list,
                    _dma.normalise_market(market))
     chains_all = _load_chains()

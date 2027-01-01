@@ -33,6 +33,9 @@ def login_gate() -> None:
     st.title(APP_NAME)
     st.caption(APP_TAGLINE)
     _, box, _ = st.columns([1, 1.2, 1])
+    flash = st.session_state.pop("login_flash", None)
+    if flash:
+        box.success(flash)
     with box:
         tab_login, tab_new = st.tabs(["Login", "New user"])
         with tab_login:
@@ -181,6 +184,7 @@ benchmarks = st.Page("screens/benchmarks.py", title="Benchmarks", icon=":materia
 reports = st.Page("screens/reports.py", title="Dashboard Reports", icon=":material/bar_chart:")
 stocks_page = st.Page("screens/stocks.py", title="Stocks Management", icon=":material/format_list_bulleted:")
 users_page = st.Page("screens/users_admin.py", title="User management", icon=":material/manage_accounts:")
+backup_page = st.Page("screens/backup.py", title="Backup & restore", icon=":material/backup:")
 
 # Sections draw a labelled divider in the sidebar: Overview | Books | Reports | Settings.
 st.navigation({
@@ -188,5 +192,5 @@ st.navigation({
     "Books": [trading, portfolio, cash, scans],
     "Reports": [reports],
     "Learnings": [learnings],
-    "Settings": [stocks_page, users_page],
+    "Settings": [stocks_page, users_page] + ([backup_page] if admin else []),   # backups: administrator only
 }).run()

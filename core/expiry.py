@@ -75,6 +75,18 @@ def next_month_expiry(today: dt.date) -> dt.date:
     return monthly_expiry(y, m)
 
 
+def current_month_expiry(today: dt.date) -> dt.date:
+    """The nearest monthly expiry still live (on or after today) — the current-month contract. After this
+    month's expiry day it is next month's."""
+    return upcoming_expiries(today, 1)[0]
+
+
+def sync_months(today: dt.date) -> list[dt.date]:
+    """The three monthly contracts NSE lists for stock options (current, next, far) — what the daily
+    option-price sync fetches."""
+    return upcoming_expiries(today, 3)
+
+
 def default_months(today: dt.date) -> list[dt.date]:
     """Next month and the month after (in December: January and February) — what the scans show."""
     nxt = next_month_expiry(today)
@@ -96,5 +108,5 @@ def label(expiry: dt.date, today: dt.date) -> str:
 
 
 __all__ = ["NSE_HOLIDAYS", "is_trading_day", "monthly_expiry", "upcoming_expiries", "next_month_expiry",
-           "default_months",
+           "default_months", "current_month_expiry", "sync_months",
            "sessions_until", "label"]

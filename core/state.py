@@ -59,6 +59,25 @@ def refresh_users() -> list[dict]:
     return st.session_state["users"]
 
 
+def after_restore(message: str) -> None:
+    """After a backup is restored this session's cached data, logins and login link belong to the old data:
+    forget them all. With a login screen the person signs in again (the message shows there); without one
+    the message shows on the Backup page."""
+    import os
+
+    for k in list(st.session_state.keys()):
+        del st.session_state[k]
+    try:
+        if "auth" in st.query_params:
+            del st.query_params["auth"]
+    except Exception:  # noqa: BLE001
+        pass
+    if os.environ.get("APP_PASSWORD", ""):
+        st.session_state["login_flash"] = message + " Log in with a login from the backup."
+    else:
+        st.session_state["backup_flash"] = [message]
+
+
 def is_admin() -> bool:
     """True for the administrator login, for any user given the Administrator flag in
     User management, or when the app runs without a password gate."""

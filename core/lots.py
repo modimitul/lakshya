@@ -102,10 +102,12 @@ def from_kotak(stock: str, stock_list: pd.DataFrame | None = None, http=None, qu
         return float("nan")
     sym = kotak.symbol_for(stock, stock_list)
     try:
-        exps = kotak.fetch_expiries(sym, http=http, quick=quick)
-        if not exps:
+        emap = kotak.fetch_expiry_map(sym, http=http, quick=quick)
+        if not emap:
             return float("nan")
-        _t, info = kotak.fetch_chain(sym, exps[0], http=http, count=10, quick=quick)
+        first = min(emap)
+        _t, info = kotak.fetch_chain(sym, first, http=http, count=10, quick=quick, raw_expiry=emap[first],
+                                     nearest=True)
     except kotak.KotakError:
         return float("nan")
     lot = info.get("lot", float("nan"))

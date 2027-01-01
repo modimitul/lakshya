@@ -1959,7 +1959,7 @@ def test_v330_daily_job_syncs_option_prices_only_with_a_token(tmp_path, monkeypa
 
     monkeypatch.setattr(upstox, "sync", fake_sync)
     res = dma_job.sync_option_prices(["RELIANCE"], None)
-    assert res["rows"] == 3 and seen["names"] == ["RELIANCE"] and len(seen["months"]) == 2
+    assert res["rows"] == 3 and seen["names"] == ["RELIANCE"] and len(seen["months"]) == 3   # current, next, far
 
     def broken(*a, **k):
         raise upstox.UpstoxError("Upstox refused the token (expired or revoked?).")
@@ -2012,7 +2012,7 @@ def _kotak_fakes():
             if url.endswith("/expiries"):
                 return R(body={"exchange": "nse_fo", "underlying": sym, "expiries": expiries.get(sym, [])})
             assert url.endswith("/option-chain") and params["instrument_type"] == "option"
-            if sym == "INFY" and int(params["count"]) > 40:
+            if sym == "INFY" and int(params.get("count", 40)) > 40:
                 return R(400, {"emsg": "count not supported"})
             if sym == "RELIANCE" and params["expiry"] == "2027-01-25":
                 return R(body=chain("RELIANCE", "2027-01-25",
@@ -2076,7 +2076,8 @@ def test_v330_kotak_sync_saves_prices_token_encrypted_and_never_in_logs(tmp_path
     res = kotak.sync(["RELIANCE", "TCS", "INFY"], months, http=Http(), today=dt.date(2026, 12, 31))
     assert res["ok"] == ["RELIANCE Jan", "RELIANCE Feb", "INFY Jan", "INFY Feb"]
     assert res["failed"] == {"TCS": "TCS has no options listed on Kotak Neo"}
-    assert kotak.settings()["count"] == 40                      # the wider chain was refused: remembered
+    assert kotak.settings()["count"] == 0                       # the wider chain was refused: Kotak's default from now on
+    assert "count" not in calls[-1][1]
     assert all(h["Authorization"] == secret for _u, _p, h in calls if h)
     chains = store.load_frame("_shared", "option_chain")
     rel = chains[(chains["stock"] == "RELIANCE") & (pd.to_datetime(chains["expiry"]) == pd.Timestamp(months[0]))]
@@ -2112,7 +2113,7 @@ def test_v330_daily_job_prefers_kotak_then_upstox(tmp_path, monkeypatch):
 
     monkeypatch.setattr(kotak, "sync", fake_sync)
     res = dma_job.sync_option_prices(["RELIANCE"], None)
-    assert res["provider"] == "Kotak Neo" and res["rows"] == 5 and len(seen["months"]) == 2
+    assert res["provider"] == "Kotak Neo" and res["rows"] == 5 and len(seen["months"]) == 3
 
     def broken(*a, **k):
         raise kotak.KotakError(kotak.REFUSED)
@@ -2539,3 +2540,364 @@ def test_v335_typed_last_strikes_and_on_demand_sync(tmp_path, monkeypatch):
                           sr=lv.support_resistance(o, spot), usual=lv.horizon_moves(o, 20),
                           manual_last={"put": (80.0, 0.15), "call": None})
     assert at90[0]["strike"] != 80.0                                   # only 100% uses the typed last strike
+
+
+# ------------------------------------------------------------------ v3.36 --
+def test_v336_current_month_is_the_default_and_sync_takes_three_months():
+    import datetime as dt
+
+    from core import expiry as ex
+
+    assert ex.current_month_expiry(dt.date(2027, 1, 1)) == dt.date(2027, 1, 25)      # 26-Jan is Republic Day
+    assert ex.current_month_expiry(dt.date(2027, 1, 25)) == dt.date(2027, 1, 25)     # expiry day still counts
+    assert ex.current_month_expiry(dt.date(2027, 1, 26)) == dt.date(2027, 2, 23)     # after it: next month
+    assert ex.sync_months(dt.date(2027, 1, 1)) == [dt.date(2027, 1, 25), dt.date(2027, 2, 23), dt.date(2027, 3, 30)]
+
+
+def _v336_chain(sym="BRITANNIA", expiry="2027-01-25"):
+    legs = []
+    for k, c, p in ((4500, "179.55", "54.00"), (4600, "113.60", "93.95"), (4700, "69.40", "146.55")):
+        for opt, px in (("CE", c), ("PE", p)):
+            legs.append({"instrument": {"optionType": opt, "strikePrice": str(k)},
+                         "quote": {"ltp": px, "close": None, "volume": 100}})
+    return {"common_data": {"mktLot": "125", "expiryDt": expiry},
+            "call": [x for x in legs if x["instrument"]["optionType"] == "CE"],
+            "put": [x for x in legs if x["instrument"]["optionType"] == "PE"]}
+
+
+def test_v336_kotak_chain_is_found_wherever_the_reply_puts_it():
+    from core import kotak
+
+    body = _v336_chain()
+    for payload in ({"data": body}, body, {"data": [body]}, {"data": {"data": body}},
+                    {"exchange": "nse_fo", "underlying": "BRITANNIA", **body}):
+        t, info = kotak.parse_chain(payload)
+        assert list(t["strike"]) == [4500.0, 4600.0, 4700.0] and info["lot"] == 125 and info["traded"] == 3
+    # no chain: the error says what the reply held (names and sizes only), with no double full stop
+    for payload, held in (({"data": []}, "{data: list[0]}"), ({"data": None}, "{data: null}"),
+                          ({"exchange": "nse_fo", "underlying": "X", "expiry": "2027-01-25"},
+                           "{exchange: text, underlying: text, expiry: text}")):
+        with pytest.raises(kotak.KotakNoChain) as e:
+            kotak.parse_chain(payload)
+        assert held in str(e.value) and "answered but sent no option chain" in str(e.value)
+        assert ".." not in str(e.value)
+    with pytest.raises(kotak.KotakNoChain, match="No Data"):
+        kotak.parse_chain({"stCode": 5203, "errMsg": "No Data", "desc": "data not found", "stat": "Not_Ok"})
+    assert kotak.shape({"data": {"call": [{"a": 1}] * 80, "n": 1.5, "s": ""}}) == \
+        "{data: {call: list[80] of {a: number}, n: number, s: empty text}}"
+    assert kotak.shape({"data": {"call": [{"a": {"b": 1}}]}}, depth=2) == "{data: {call: list[1]}}"
+
+
+def test_v336_kotak_sends_the_expiry_as_listed_and_falls_back_to_default_width_then_nearest(tmp_path, monkeypatch):
+    import datetime as dt
+
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core import kotak, store
+
+    monkeypatch.setattr(kotak.time, "sleep", lambda s: None)
+    kotak.save_token("k" * 36)
+    calls = []
+
+    class R:
+        def __init__(self, body, code=200):
+            self.status_code, self._b, self.headers = code, body, {}
+
+        def json(self):
+            return self._b
+
+    class Http:                          # expiries come back as "25-Jan-2027"; a chain only without count
+        def get(self, url, params=None, headers=None, timeout=None):
+            calls.append((url.rsplit("/", 1)[-1], dict(params)))
+            if url.endswith("/expiries"):
+                return R({"expiries": ["25-Jan-2027", "23-Feb-2027"]})
+            if "count" in params:
+                return R({"data": []})
+            if params.get("expiry") == "25-Jan-2027":
+                return R({"data": _v336_chain(expiry="2027-01-25")})
+            return R({"data": []})
+
+    res = kotak.sync(["BRITANNIA"], [dt.date(2027, 1, 25), dt.date(2027, 2, 23)], http=Http(),
+                     today=dt.date(2027, 1, 1))
+    assert res["ok"] == ["BRITANNIA Jan"] and "answered but sent no option chain" in res["failed"]["BRITANNIA Feb"]
+    chain_calls = [p for u, p in calls if u == "option-chain"]
+    assert chain_calls[0] == {"exchange": "nse_fo", "expiry": "25-Jan-2027", "instrument_type": "option",
+                              "count": 60, "underlying": "BRITANNIA"}                 # the listed value, untouched
+    assert "count" not in chain_calls[1] and chain_calls[1]["expiry"] == "25-Jan-2027"
+    assert kotak.settings()["count"] == 0                      # default width worked: used from now on
+    assert all("count" not in p for p in chain_calls[2:])
+    # Feb isn't the nearest expiry, so no "no-date" attempt was made for it
+    assert all("expiry" in p for p in chain_calls)
+    chains = store.load_frame("_shared", "option_chain")
+    assert set(chains["stock"]) == {"BRITANNIA"} and len(chains) == 3
+
+    class Nearest(Http):                 # only a call without a date returns the chain
+        def get(self, url, params=None, headers=None, timeout=None):
+            if url.endswith("/option-chain") and "expiry" not in params:
+                calls.append(("option-chain", dict(params)))
+                return R({"data": _v336_chain(expiry="2027-01-25")})
+            if url.endswith("/option-chain"):
+                calls.append(("option-chain", dict(params)))
+                return R({"data": []})
+            return super().get(url, params, headers, timeout)
+
+    calls.clear()
+    t, info = kotak.fetch_chain("BRITANNIA", dt.date(2027, 1, 25), http=Nearest(), raw_expiry="25-Jan-2027",
+                                nearest=True)
+    assert len(t) == 3 and [("expiry" in p) for _u, p in calls] == [True, False]
+    # ...but a nearest chain for another date is not taken for this month
+    with pytest.raises(kotak.KotakNoChain, match="nearest chain is 25-Jan-2027"):
+        kotak.fetch_chain("BRITANNIA", dt.date(2027, 2, 23), http=Nearest(), raw_expiry="23-Feb-2027", nearest=True)
+
+
+def test_v336_kotak_sync_stops_early_when_no_chain_ever_comes_back(tmp_path, monkeypatch):
+    import datetime as dt
+
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core import kotak
+
+    monkeypatch.setattr(kotak.time, "sleep", lambda s: None)
+    kotak.save_token("k" * 36)
+    n = {"chain": 0}
+
+    class R:
+        status_code, headers = 200, {}
+
+        def __init__(self, body):
+            self._b = body
+
+        def json(self):
+            return self._b
+
+    class Http:
+        def get(self, url, params=None, headers=None, timeout=None):
+            if url.endswith("/expiries"):
+                return R({"expiries": ["2027-01-25", "2027-02-23"]})
+            n["chain"] += 1
+            return R({"data": []})
+
+    stocks = [f"S{i}" for i in range(20)]
+    res = kotak.sync(stocks, [dt.date(2027, 1, 25), dt.date(2027, 2, 23)], http=Http(), today=dt.date(2027, 1, 1))
+    assert res["ok"] == [] and "Stopped after 5 stocks" in res["stopped"]
+    assert {k.split()[0] for k in res["failed"]} == {f"S{i}" for i in range(5)}      # the other 15 not asked
+    assert kotak.settings()["last_sync"]["stopped"] == res["stopped"]
+    assert n["chain"] <= 5 * (3 + 2)              # per stock: Jan 3 tries (wide, default, no date), Feb 2
+
+
+def test_v336_kotak_chain_with_strikes_far_from_the_share_price_is_not_saved(tmp_path, monkeypatch):
+    import datetime as dt
+
+    import pandas as pd
+
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core import kotak, store
+
+    monkeypatch.setattr(kotak.time, "sleep", lambda s: None)
+    kotak.save_token("k" * 36)
+    store.save_frame("_shared", "price_history", pd.DataFrame(
+        {"stock": ["BRITANNIA", "BRITANNIA"], "date": pd.to_datetime(["2026-12-30", "2026-12-31"]),
+         "open": 0.0, "high": 0.0, "low": 0.0, "close": [4590.0, 4598.1]}))
+    paise = _v336_chain()
+    for side in ("call", "put"):
+        for leg in paise[side]:
+            leg["instrument"]["strikePrice"] = str(float(leg["instrument"]["strikePrice"]) * 100)
+
+    class R:
+        status_code, headers = 200, {}
+
+        def __init__(self, body):
+            self._b = body
+
+        def json(self):
+            return self._b
+
+    class Http:
+        def __init__(self, body):
+            self.body = body
+
+        def get(self, url, params=None, headers=None, timeout=None):
+            if url.endswith("/expiries"):
+                return R({"expiries": ["2027-01-25"]})
+            return R({"data": self.body})
+
+    res = kotak.sync(["BRITANNIA"], [dt.date(2027, 1, 25)], http=Http(paise), today=dt.date(2027, 1, 1))
+    assert res["ok"] == [] and "don't match the share price ₹4,598 — not saved" in res["failed"]["BRITANNIA Jan"]
+    assert store.load_frame("_shared", "option_chain") is None
+    res = kotak.sync(["BRITANNIA"], [dt.date(2027, 1, 25)], http=Http(_v336_chain()), today=dt.date(2027, 1, 1))
+    assert res["ok"] == ["BRITANNIA Jan"]
+
+
+def test_v336_kotak_diagnose_shows_each_reply_and_never_the_token(tmp_path, monkeypatch):
+    import datetime as dt
+
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core import kotak
+
+    secret = "ec6a746c-e44b-455e-abf2-c13352b2fc45"
+    kotak.save_token(secret)
+
+    class R:
+        def __init__(self, body, code=200, text=""):
+            self.status_code, self._b, self.headers, self.text = code, body, {}, text
+
+        def json(self):
+            if self._b is None:
+                raise ValueError("not json")
+            return self._b
+
+    class Http:
+        def get(self, url, params=None, headers=None, timeout=None):
+            assert headers["Authorization"] == secret
+            if url.endswith("/expiries"):
+                return R({"exchange": "nse_fo", "underlying": "BRITANNIA", "expiries": ["2027-01-25", "2027-02-23"]})
+            if "count" in params:
+                return R({"data": [], "echo": secret})             # even an echoed token is blanked out
+            if "expiry" in params:
+                return R(None, 502, "<html>Bad gateway</html>")
+            return R({"data": _v336_chain()})
+
+    steps = kotak.diagnose("BRITANNIA", dt.date(2027, 1, 25), http=Http())
+    assert [s["call"] for s in steps] == ["Expiry list", "Option chain · 60 strikes each side",
+                                          "Option chain · Kotak's default width",
+                                          "Option chain · nearest expiry, no date sent"]
+    assert steps[0]["status"] == 200 and "2 expiries listed: 2027-01-25, 2027-02-23" in steps[0]["result"]
+    assert steps[1]["reply"] == "{data: list[0], echo: text}" and "answered but sent no option chain" in steps[1]["result"]
+    assert steps[2]["status"] == 502 and steps[2]["reply"] == "not JSON" and "Bad gateway" in steps[2]["excerpt"]
+    assert steps[3]["result"].startswith("✅ 3 strikes (4,500–4,700), 3 with a price today, lot 125")
+    assert steps[3]["excerpt"].startswith("first strike as sent: {")
+    everything = repr(steps)
+    assert secret not in everything and "<TOKEN>" in steps[1]["excerpt"]
+    assert all("Authorization" not in repr(s["sent"]) for s in steps)
+
+
+def _v336_data(tmp, monkeypatch, name):
+    """Point the app at a fresh data dir (its own key) and forget cached key/engine."""
+    from core import backup
+
+    d = tmp / name
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(d))
+    backup.reset_caches()
+    return d
+
+
+def test_v336_backup_round_trip_wrong_passphrase_tampering_and_undo(tmp_path, monkeypatch):
+    import pandas as pd
+
+    from core import backup, store
+
+    _v336_data(tmp_path, monkeypatch, "srv")
+    monkeypatch.delenv("LAKSHYA_SECRET_KEY", raising=False)
+    store.save_users([{"slug": "mitul", "name": "Mitul"}, {"slug": "dad", "name": "Dad"}])
+    store.save_frame("mitul", "trades", pd.DataFrame({"stock": ["RELIANCE"], "qty": [10]}))
+    store.save_json("_shared", "kotak_settings", {"token_enc": "x", "count": 0})
+    with pytest.raises(backup.BackupError, match="at least 8"):
+        backup.make_backup("short", "short")
+    with pytest.raises(backup.BackupError, match="don't match"):
+        backup.make_backup("long enough 1", "long enough 2")
+    blob, man = backup.make_backup("a long passphrase", "a long passphrase")
+    assert blob.startswith(backup.MAGIC) and man["logins"] == 2 and man["key"] == "file"
+    key = (tmp_path / "srv" / ".secret.key").read_bytes().strip()
+    assert key not in blob and b"RELIANCE" not in blob and b"Mitul" not in blob    # nothing readable inside
+    assert "key" in man and key.decode() not in repr(man)                          # the manifest holds no secret
+    with pytest.raises(backup.BackupError, match="Wrong passphrase"):
+        backup.open_backup(blob, "not the passphrase")
+    bad = bytearray(blob)
+    bad[len(bad) // 2] ^= 1
+    with pytest.raises(backup.BackupError, match="Wrong passphrase — or the file is damaged"):
+        backup.open_backup(bytes(bad), "a long passphrase")
+    with pytest.raises(backup.BackupError, match="isn't a Lakshya backup"):
+        backup.open_backup(b"PK\x03\x04 a zip", "a long passphrase")
+    with pytest.raises(backup.BackupError, match="cut short"):
+        backup.open_backup(blob[:30], "a long passphrase")
+    c = backup.open_backup(blob, "a long passphrase")
+    assert c.summary["logins"] == ["Dad", "Mitul"] and c.summary["key_included"] and c.summary["saved_tables"] == 1
+    # the data changes after the backup, then the backup is restored while the engine is open
+    store.save_frame("mitul", "trades", pd.DataFrame({"stock": ["TCS"], "qty": [1]}))
+    store.save_users([{"slug": "mitul", "name": "Mitul"}])
+    res = backup.restore(c)
+    assert not res["key_changed"] and "before-restore-" in res["copy"]
+    assert store.load_frame("mitul", "trades")["stock"].tolist() == ["RELIANCE"]
+    assert [u["name"] for u in store.load_users()] == ["Mitul", "Dad"]
+    assert [p.name.split("-2")[0] for p in backup.copies()] == ["before-restore"]
+    backup.undo_last()                                        # back to TCS
+    assert store.load_frame("mitul", "trades")["stock"].tolist() == ["TCS"]
+    assert [p.name.split("-2")[0] for p in backup.copies()] == ["before-undo", "before-restore"]
+    for _ in range(6):
+        backup.safety_copy("x")
+    assert len(backup.copies()) == backup.KEEP_COPIES          # only the newest are kept
+
+
+def test_v336_backup_moves_to_a_new_server_with_a_different_key(tmp_path, monkeypatch):
+    import pandas as pd
+
+    from core import backup, kotak, store
+
+    monkeypatch.delenv("LAKSHYA_SECRET_KEY", raising=False)
+    _v336_data(tmp_path, monkeypatch, "old")
+    store.save_users([{"slug": "mitul", "name": "Mitul"}])
+    store.save_frame("mitul", "portfolio", pd.DataFrame({"stock": ["INFY"], "qty": [5]}))
+    kotak.save_token("k" * 36)
+    blob, _ = backup.make_backup("moving day 2027", "moving day 2027")
+    old_key = (tmp_path / "old" / ".secret.key").read_bytes()
+
+    new = _v336_data(tmp_path, monkeypatch, "new")             # a fresh server: its own key, one other login
+    store.save_users([{"slug": "admin", "name": "Admin"}])
+    store.save_frame("admin", "trades", pd.DataFrame({"stock": ["X"]}))
+    assert (new / ".secret.key").read_bytes() != old_key
+    res = backup.restore(backup.open_backup(blob, "moving day 2027"))
+    assert res["key_changed"] and (new / ".secret.key").read_bytes().strip() == old_key.strip()
+    assert oct((new / ".secret.key").stat().st_mode & 0o777) == "0o600"
+    assert store.load_frame("mitul", "portfolio")["stock"].tolist() == ["INFY"]     # readable with the restored key
+    assert kotak._token() == "k" * 36                           # the saved broker token came along, still encrypted
+    assert [u["name"] for u in store.load_users()] == ["Mitul"]
+    backup.undo_last()                                          # and back to the new server's own data and key
+    assert store.load_frame("admin", "trades")["stock"].tolist() == ["X"]
+
+
+def test_v336_backup_key_setting_mismatch_is_refused_before_anything_changes(tmp_path, monkeypatch):
+    import pandas as pd
+
+    from core import backup, store
+
+    monkeypatch.delenv("LAKSHYA_SECRET_KEY", raising=False)
+    _v336_data(tmp_path, monkeypatch, "file")
+    store.save_frame("mitul", "trades", pd.DataFrame({"stock": ["RELIANCE"]}))
+    blob, _ = backup.make_backup("a long passphrase", "a long passphrase")
+    _v336_data(tmp_path, monkeypatch, "env")
+    monkeypatch.setenv("LAKSHYA_SECRET_KEY", "some other server passphrase")
+    backup.reset_caches()
+    store.save_frame("other", "trades", pd.DataFrame({"stock": ["KEEP"]}))
+    with pytest.raises(backup.BackupError, match="LAKSHYA_SECRET_KEY setting — remove that setting"):
+        backup.open_backup(blob, "a long passphrase")
+    assert store.load_frame("other", "trades")["stock"].tolist() == ["KEEP"]
+    # a backup made where the key is the setting carries no key file, and restores where the setting matches
+    blob2, man2 = backup.make_backup("a long passphrase", "a long passphrase")
+    assert man2["key"].startswith("LAKSHYA_SECRET_KEY") and ".secret.key" not in man2["files"]
+    assert backup.open_backup(blob2, "a long passphrase").key is None
+
+
+def test_v336_backup_command_line_check_is_a_dry_run(tmp_path, monkeypatch, capsys):
+    import getpass
+
+    import pandas as pd
+
+    from core import backup, store
+
+    monkeypatch.delenv("LAKSHYA_SECRET_KEY", raising=False)
+    _v336_data(tmp_path, monkeypatch, "cli")
+    store.save_users([{"slug": "mitul", "name": "Mitul"}])
+    store.save_frame("mitul", "trades", pd.DataFrame({"stock": ["RELIANCE"]}))
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": "cli passphrase 1")
+    out = tmp_path / "b.lakshya-backup"
+    assert backup.main(["make", str(out)]) == 0
+    assert oct(out.stat().st_mode & 0o777) == "0o600"
+    store.save_frame("mitul", "trades", pd.DataFrame({"stock": ["CHANGED"]}))
+    assert backup.main(["check", str(out)]) == 0
+    text = capsys.readouterr().out
+    assert "everything in it is intact" in text and "Logins (1): Mitul" in text and "Dry run" in text
+    assert store.load_frame("mitul", "trades")["stock"].tolist() == ["CHANGED"]      # untouched
+    monkeypatch.setattr("builtins.input", lambda prompt="": "no")
+    assert backup.main(["restore", str(out)]) == 1
+    assert backup.main(["restore", str(out), "--yes"]) == 0
+    assert store.load_frame("mitul", "trades")["stock"].tolist() == ["RELIANCE"]
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": "wrong passphrase")
+    assert backup.main(["check", str(out)]) == 2 and "Wrong passphrase" in capsys.readouterr().err

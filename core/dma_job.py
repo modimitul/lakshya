@@ -98,7 +98,7 @@ def option_provider():
 
 def sync_option_prices(names: list[str], stock_list, months=None) -> dict | None:
     """Real option prices for the F&O stocks from Kotak Neo or Upstox (whichever has a token saved), for
-    next month and the month after. Never raises: a failure is logged and shown on the Scans page."""
+    the three listed monthly contracts (current, next, far). Never raises: a failure is logged and shown on the Scans page."""
     from zoneinfo import ZoneInfo
 
     from . import expiry as _exp
@@ -109,7 +109,7 @@ def sync_option_prices(names: list[str], stock_list, months=None) -> dict | None
     name = getattr(provider, "SOURCE", "Upstox")
     err_cls = getattr(provider, "KotakError", None) or getattr(provider, "UpstoxError")
     today = pd.Timestamp.now(tz=ZoneInfo("Asia/Kolkata")).date()
-    months = months or _exp.default_months(today)
+    months = months or _exp.sync_months(today)
     try:
         res = provider.sync(names, months, stock_list=stock_list, today=today)
         log.info("%s option prices: %d chain(s) saved (%d rows); %d failed", name, len(res["ok"]), res["rows"],
