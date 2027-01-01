@@ -29,7 +29,8 @@ import pandas as pd
 TRADING_DAYS = 252
 RATE = 0.065                 # risk-free rate for the model (about the Indian T-bill yield)
 HV_WINDOW = 60
-Z_FOR = {0.75: 0.6745, 0.80: 0.8416, 0.85: 1.0364, 0.90: 1.2816, 0.95: 1.6449}
+Z_FOR = {0.75: 0.6745, 0.80: 0.8416, 0.85: 1.0364, 0.90: 1.2816, 0.95: 1.6449,
+         1.00: 3.0902}   # "100%": no strike is truly certain — the model uses 99.9%; with NSE prices, the last strike
 
 
 EDGE_STRONG = "✅ Made money in past test"
@@ -40,57 +41,63 @@ EDGE_HELP = ("Edge = this exact rule (same distance from the price, your profit 
              "replayed on the stock's own last 2 years. ✅ it made money overall and won about as often as "
              "the target; 🟡 it made money but won less often than the target; ⏳ it made money, but results "
              "fall before this expiry, so wait until they are out. Stocks where it lost money are left out.")
+# Strategy names follow the Strategy Guide (core/strategies.py): Naked Put Sell, Naked Call Sell, Bull Put Spread,
+# Bear Call Spread, ... A qualifier, when needed, goes in brackets after the name: "(far OTM)", "(at support)".
+NAKED_PUT, NAKED_CALL, BULL_PUT, BEAR_CALL = "Naked Put Sell", "Naked Call Sell", "Bull Put Spread", "Bear Call Spread"
+PUT_OR_SPREAD = f"{NAKED_PUT} or {BULL_PUT}"
+
 STRATEGY_MEANING = {
-    "Naked put": "Sell one put. You keep the premium if the price stays above the strike till expiry. "
-                 "Below it you lose (or buy the shares at the strike) — so exit on the stop.",
-    "Bull put spread": "Sell this put and buy a lower put as insurance. You keep the difference if the price "
-                       "stays above the strike; the bought put caps how much you can lose.",
-    "Bear call spread": "Sell this call and buy a higher call as insurance. You keep the difference if the price "
-                        "stays below the strike; the bought call caps how much you can lose.",
-    "Naked call": "Sell one call. You keep the premium if the price stays below the strike till expiry. "
-                  "Above it losses have no cap — exit on the stop. Indices only, never single stocks.",
+    NAKED_PUT: "Sell one put. You keep the premium if the price stays above the strike till expiry. "
+               "Below it you lose (or buy the shares at the strike) — so exit on the stop.",
+    BULL_PUT: "Sell this put and buy a lower put as insurance. You keep the difference if the price "
+              "stays above the strike; the bought put caps how much you can lose.",
+    BEAR_CALL: "Sell this call and buy a higher call as insurance. You keep the difference if the price "
+               "stays below the strike; the bought call caps how much you can lose.",
+    NAKED_CALL: "Sell one call. You keep the premium if the price stays below the strike till expiry. "
+                "Above it losses have no cap — exit on the stop. Indices only, never single stocks.",
 }
 
 
 STRATEGY_SHORT = {
-    "Naked put": "Keep the premium if the price stays above the strike; no cap on the loss below it",
-    "Bull put spread": "Sell this put + buy a lower put (insurance): profit above the strike, loss capped",
-    "Bear call spread": "Sell this call + buy a higher call (insurance): profit below the strike, loss capped",
-    "Naked call": "Keep the premium if the index stays below the strike; no cap on the loss above it",
-    "Naked put or spread": "Naked put — or buy the insurance put shown to make it a bull put spread (loss capped)",
+    NAKED_PUT: "Keep the premium if the price stays above the strike; no cap on the loss below it",
+    BULL_PUT: "Sell this put + buy a lower put (insurance): profit above the strike, loss capped",
+    BEAR_CALL: "Sell this call + buy a higher call (insurance): profit below the strike, loss capped",
+    NAKED_CALL: "Keep the premium if the index stays below the strike; no cap on the loss above it",
+    PUT_OR_SPREAD: "Naked Put Sell — or buy the insurance put shown to make it a Bull Put Spread (loss capped)",
 }
+
+
+def _which(strategy: str) -> str:
+    s = str(strategy).lower()
+    if "bear call spread" in s:
+        return BEAR_CALL
+    if "naked call" in s:
+        return NAKED_CALL
+    if "or bull put spread" in s:
+        return PUT_OR_SPREAD
+    if "bull put spread" in s:
+        return BULL_PUT
+    if "naked put" in s:
+        return NAKED_PUT
+    return ""
+
+
+def is_far_otm(strategy: str) -> bool:
+    """A strategy marked "(far OTM)" — at a lifetime high, sold at least 95% out of the money."""
+    return "(far otm)" in str(strategy).lower()
 
 
 def strategy_short(strategy: str) -> str:
     """One-line plain-English version for a table cell."""
-    s = str(strategy)
-    if "Bear call spread" in s:
-        return STRATEGY_SHORT["Bear call spread"]
-    if "Naked call" in s:
-        return STRATEGY_SHORT["Naked call"]
-    if "or bull put spread" in s:
-        return STRATEGY_SHORT["Naked put or spread"]
-    if "Bull put spread" in s:
-        return STRATEGY_SHORT["Bull put spread"]
-    if "aked put" in s:
-        return STRATEGY_SHORT["Naked put"]
-    return ""
+    return STRATEGY_SHORT.get(_which(strategy), "")
 
 
 def strategy_meaning(strategy: str) -> str:
-    s = str(strategy)
-    if "Bear call spread" in s:
-        return STRATEGY_MEANING["Bear call spread"]
-    if "Naked call" in s:
-        return STRATEGY_MEANING["Naked call"]
-    if "or bull put spread" in s:
-        return (STRATEGY_MEANING["Naked put"] + " Or turn it into a bull put spread by buying the "
-                "insurance put shown, which caps the loss.")
-    if "Bull put spread" in s:
-        return STRATEGY_MEANING["Bull put spread"]
-    if "Naked put" in s or "naked put" in s:
-        return STRATEGY_MEANING["Naked put"]
-    return ""
+    w = _which(strategy)
+    if w == PUT_OR_SPREAD:
+        return (STRATEGY_MEANING[NAKED_PUT] + " Or turn it into a Bull Put Spread by buying the insurance put shown — "
+                "then the loss is capped.")
+    return STRATEGY_MEANING.get(w, "")
 
 
 # ------------------------------------------------------------- Black-Scholes --
@@ -498,19 +505,18 @@ def scan_stock(stock: str, closes: pd.Series, row: dict, *, large_cap: bool, ind
                 "month_rises": list((monthly or {}).get("rises", [])), "month_falls": list((monthly or {}).get("falls", []))})
 
     if side == "put":
-        strategy = ("Naked put" if index else
-                    "Naked put (buy-list price) or bull put spread" if large_cap else "Bull put spread")
+        strategy = NAKED_PUT if index else (PUT_OR_SPREAD if large_cap else BULL_PUT)
         if state == _dma.STATE_HIGH:
-            strategy = "Far-OTM " + strategy[0].lower() + strategy[1:]
+            strategy += " (far OTM)"
         if entry == "support":
-            strategy = ("Naked put" if index else "Bull put spread") + " at support"
+            strategy = (NAKED_PUT if index else BULL_PUT) + " (at support)"
         spot_stop = max(float(dma200) if pd.notna(dma200) else 0.0, setup["strike"])
         stop_txt = f"close below ₹{spot_stop:,.0f}" + (" (200 DMA)" if pd.notna(dma200) and dma200 >= setup["strike"]
                                                        else " (your strike)")
     else:
-        strategy = "Naked call (far OTM, outside event weeks)" if index else "Bear call spread"
+        strategy = f"{NAKED_CALL} (far OTM, outside event weeks)" if index else BEAR_CALL
         if entry == "resistance":
-            strategy = "Naked call at resistance (far OTM)" if index else "Bear call spread at resistance"
+            strategy = f"{NAKED_CALL} (at resistance, far OTM)" if index else f"{BEAR_CALL} (at resistance)"
         spot_stop = min(float(dma200) if pd.notna(dma200) else float("inf"), setup["strike"])
         stop_txt = f"close above ₹{spot_stop:,.0f}" + (" (200 DMA)" if pd.notna(dma200) and dma200 <= setup["strike"]
                                                        else " (your strike)")

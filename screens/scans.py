@@ -14,6 +14,7 @@ from core import state, store
 from core.columns import data_editor as col_editor
 from core.filters import plain_table
 from core.formatting import inr
+from core.option_scan import BULL_PUT, NAKED_PUT, PUT_OR_SPREAD, is_far_otm
 
 owner = state.user_name()
 st.title("Scans")
@@ -190,7 +191,7 @@ def _scan_months(today) -> list:
 CHAIN_FRAME = "option_chain"
 CHAIN_META = ["stock", "expiry", "spot", "as_of", "source", "uploaded_at"]
 MIN_POP = 75.0      # never suggest a trade whose probability of profit is lower (per the person's rule)
-MIN_PREMIUM = 0.10  # a premium below this is not worth selling
+MIN_PREMIUM = 0.05  # below one NSE tick there is nothing to sell
 
 
 def _load_chains() -> pd.DataFrame:
@@ -558,6 +559,7 @@ def _strategy_builder(stock: str, expiry, *, history: pd.DataFrame, market: pd.D
     from core import dma as _dma
     from core import expiry as _exp
     from core import levels as _lv
+    from core import chain_reader as cr
     from core import lots as _lots
     from core.chain_reader import CHAIN_COLUMNS
 
@@ -612,6 +614,15 @@ def _strategy_builder(stock: str, expiry, *, history: pd.DataFrame, market: pd.D
          f"−{mf * 100:.1f}% monthly max fall" if mf == mf else None,
          f"On average over {mon.get('n', 0)} complete months, the lowest the stock went below the previous "
          "month's close — from today's price.")
+    lp = cr.last_strike(ctab, "put", spot) if ctab is not None else None
+    lc = cr.last_strike(ctab, "call", spot) if ctab is not None else None
+    d = st.columns(6)
+    card(d[0], "Last put strike", f"₹{lp[0]:,.0f}" if lp else "—",
+         (f"PE ₹{lp[1]:,.2f} · {(lp[0] / spot - 1) * 100:+.1f}%" if lp else "needs NSE prices"),
+         "The lowest put strike with a price today for this month (the furthest out) — what 100% sells.")
+    card(d[1], "Last call strike", f"₹{lc[0]:,.0f}" if lc else "—",
+         (f"CE ₹{lc[1]:,.2f} · {(lc[0] / spot - 1) * 100:+.1f}%" if lc else "needs NSE prices"),
+         "The highest call strike with a price today for this month.")
     more = []
     if sr.get("supports"):
         more.append("supports " + ", ".join(f"₹{g['level']:,.0f} ({g['touches']}×)" for g in sr["supports"][:4]))
@@ -685,7 +696,7 @@ def _strategy_builder(stock: str, expiry, *, history: pd.DataFrame, market: pd.D
         return f"₹{v * lot:,.0f} / lot" if lot == lot else f"₹{v:,.2f} / share"
 
     credit = ev["credit"]
-    covered = strat == "Covered call"
+    covered = strat == "Covered Call"
     what = "the call" if covered else "the position"
     metrics = {
         "Profit": (f"{money(ev['profit_target'])} — " + (f"buy back {what} at ₹{ev['exit_profit_at']:,.2f}" if credit
@@ -797,11 +808,13 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
     today = _today_ist()
     exps = _month_choices(today)
     c2, c1, c3, c4, c5 = st.columns([2, 1, 1, 1, 1])
-    prob = c1.selectbox("Chance of expiring worthless", [0.75, 0.80, 0.85, 0.90, 0.95], index=3, key="os_prob",
-                        format_func=lambda v: f"{int(v * 100)}%",
+    prob = c1.selectbox("Chance of expiring worthless", [0.75, 0.80, 0.85, 0.90, 0.95, 1.00], index=3, key="os_prob",
+                        format_func=lambda v: f"{int(round(v * 100))}%",
                         help="Higher = further from the price and wins more often, but each win is small next to "
                              "the loss when it fails. A fairly priced 90% trade risks about ₹9 to make ₹1; 80% about "
-                             "₹4; 75% about ₹3. Trades with a probability of profit below "
+                             "₹4; 75% about ₹3. **100%** sells the last strike that has a price today (the furthest "
+                             "out; the model uses 99.9% without NSE prices) — no strike is truly certain and the "
+                             "premium there is tiny. Trades with a probability of profit below "
                              f"{MIN_POP:.0f}% are never suggested.")
     opts_m = [e.isoformat() for e in exps]
     dflt = _default_months(today)[0].isoformat()
@@ -1039,6 +1052,10 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                          f"({mx['stop_reason']})") if pd.notna(mx["spot_stop"]) else "")
             strikes_txt = _legs.text_for(_legs.kind_of(r["strategy"]), strike, prem, mx["hedge_strike"],
                                          mx["hedge_premium"], side)
+
+            def last_txt(kind, _ct=ctab, _sp=spot):
+                ls = cr.last_strike(_ct, kind, _sp) if _ct is not None else None
+                return f"{ls[0]:,.0f} {'PE' if kind == 'put' else 'CE'} ₹{ls[1]:,.2f}" if ls else "—"
             m_rise = pd.to_numeric(r.get("month_rise"), errors="coerce")
             m_fall = pd.to_numeric(r.get("month_fall"), errors="coerce")
             u_px = spot * (1 - u_frac) if side == "put" else spot * (1 + u_frac)
@@ -1095,6 +1112,7 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
             rows.append({          # default order (the ⚙ Columns button can change it per login)
                 "Stock": r["stock"], "Spot": _m(spot), "Strategy": r["strategy"],
                 "Strikes": strikes_txt, "Strike": strike, "Premium": prem, "Bid / Ask": ba_txt,
+                "Last put strike": last_txt("put"), "Last call strike": last_txt("call"),
                 "Probability of profit": _p(mx["pop"]), "Chance OTM": _p(mx["chance_otm"]),
                 "Max loss / share": maxloss,
                 "Insurance (buy)": hedge, "Breakeven": _m(mx["breakeven"]),
@@ -1149,6 +1167,11 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                 help="Per share. From the NSE prices you loaded (last traded price, or the middle of bid and ask when "
                      "it has not traded); a model estimate when none are loaded. Type a number to override. Clear "
                      "both Strike and Premium to go back to the automatic numbers."),
+            "Last put strike": st.column_config.TextColumn(
+                help="The lowest put strike with a price today in the loaded NSE prices (the furthest out), with its "
+                     "premium. — = no NSE prices loaded for this stock and month."),
+            "Last call strike": st.column_config.TextColumn(
+                help="The highest call strike with a price today in the loaded NSE prices, with its premium."),
             "Bid / Ask": st.column_config.TextColumn(
                 help="Best buy and sell quotes for this strike in the NSE prices you loaded. A seller usually gets "
                      "close to the bid."),
@@ -1304,7 +1327,7 @@ def _strike_columns(rows: list[tuple[str, str]], months: list, today, history: p
         for m in months:
             ch = chains[(chains["stock"] == stock) & (chains["expiry"] == m)]
             spot = float(ch["spot"].dropna().iloc[0]) if not ch.empty and ch["spot"].notna().any() else None
-            p = prob if "Far-OTM" not in strategy else max(prob, 0.95)
+            p = prob if not is_far_otm(strategy) else max(prob, 0.95)
             res = _legs.plan(strategy, closes=closes, expiry=m, today=today, prob=p, ivp=ivp, index=stock in indices,
                              chain=ch[CHAIN_COLUMNS] if not ch.empty else None, spot=spot)
             if res["text"]:
@@ -1631,12 +1654,12 @@ def _dma_section() -> None:
         if state_ in (_dma.STATE_BELOW, _dma.STATE_BELOW_FALLING, _dma.STATE_FIRST_CLOSE):
             return "Wait"
         if stock in indices:
-            base = "Naked put"
+            base = NAKED_PUT
         elif stock in big:
-            base = "Naked put (buy-list price) or bull put spread"
+            base = PUT_OR_SPREAD
         else:
-            base = "Bull put spread"
-        return ("Far-OTM " + base[0].lower() + base[1:]) if state_ == _dma.STATE_HIGH else base
+            base = BULL_PUT
+        return (base + " (far OTM)") if state_ == _dma.STATE_HIGH else base
 
     strat_map = {r["stock"]: _put_strategy(r["stock"], r["state"]) for _, r in above.iterrows()} if not above.empty else {}
     put_strikes = _strike_columns(list(strat_map.items()), months, today, store.load_frame("_shared", "price_history"),

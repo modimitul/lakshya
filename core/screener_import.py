@@ -169,22 +169,24 @@ def strategy_for(view: str, *, fno: bool, state: str, below: bool, falling: bool
         if dear:
             return "No options (not in F&O)", "Expensive — hold what you have; no fresh buying"
         return "No options (not in F&O)", "Mixed valuation"
-    put = "Naked put" if index else ("Naked put (buy-list price) or bull put spread" if large_cap else "Bull put spread")
+    from .option_scan import BULL_PUT, NAKED_PUT, PUT_OR_SPREAD
+
+    put = NAKED_PUT if index else (PUT_OR_SPREAD if large_cap else BULL_PUT)
     if cheap:
         if below and falling:
             return "Wait", "Cheap, but below a falling 200 DMA — sell puts after it reclaims the 200 DMA (your rule)"
         return put, "Cheap and the trend is not against you — get paid to wait for a lower entry"
     if dear:
         if below or falling:
-            return "Bear call spread", "Expensive and the trend has turned down — sell a call spread above the price"
+            return "Bear Call Spread", "Expensive and the trend has turned down — sell a call spread above the price"
         if held:
-            return "Covered call", "Expensive but still rising — sell a far call against shares you hold"
+            return "Covered Call", "Expensive but still rising — sell a far call against shares you hold"
         return "Skip", "Expensive but still rising — no naked or spread calls against an uptrend"
     if below and falling:
-        return "Bear call spread", "Mixed valuation and a falling 200 DMA — follow the trend with a call spread above"
+        return "Bear Call Spread", "Mixed valuation and a falling 200 DMA — follow the trend with a call spread above"
     if not below and not falling:
-        return "Bull put spread", "Mixed valuation but the trend is up — a put spread below, loss capped"
-    return "Iron condor (far OTM)", "Mixed valuation and no clear trend — a far range trade on both sides, or skip"
+        return "Bull Put Spread", "Mixed valuation but the trend is up — a put spread below, loss capped"
+    return "Iron Condor (far OTM)", "Mixed valuation and no clear trend — a far range trade on both sides, or skip"
 
 
 __all__ = ["read", "match_stocks", "view_of", "strategy_for", "ScreenerImportError", "VAL_COLUMNS", "HIST_LABELS"]

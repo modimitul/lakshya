@@ -395,11 +395,32 @@ def premium_at(chain: pd.DataFrame, strike: float, kind: str) -> tuple[float, fl
     return float(prem) if pd.notna(prem) else float("nan"), float(bid), float(ask)
 
 
+def last_strike(chain: pd.DataFrame, kind: str, spot: float):
+    """The last strike out of the money — the lowest put / highest call — that has a price today.
+    Returns (strike, premium) or None."""
+    if chain is None or chain.empty or not spot > 0:
+        return None
+    ks = sorted(chain["strike"].astype(float))
+    cands = [k for k in ks if k < spot] if kind == "put" else [k for k in reversed(ks) if k > spot]
+    for k in cands:
+        prem = premium_at(chain, k, kind)[0]
+        if prem > 0:
+            return k, float(prem)
+    return None
+
+
 def pick_strike(chain: pd.DataFrame, kind: str, spot: float, tau: float, prob: float):
     """The listed strike closest to the price whose own market premium gives at least `prob` chance of
-    expiring worthless. Returns (strike, premium, chance) or None when the chain has no such strike."""
+    expiring worthless. Returns (strike, premium, chance) or None when the chain has no such strike.
+    prob = 100%: no strike is certain, so the last strike with a price (the furthest out) is taken."""
     if chain is None or chain.empty or not (spot > 0 and tau > 0):
         return None
+    if prob >= 0.99995:                                  # exactly 100%
+        ls = last_strike(chain, kind, spot)
+        if not ls:
+            return None
+        iv = implied_vol(spot, ls[0], tau, ls[1], kind)
+        return ls[0], ls[1], (prob_beyond(spot, ls[0], tau, iv, kind) if iv == iv else float("nan"))
     ks = sorted(chain["strike"].astype(float))
     cands = [k for k in reversed(ks) if k < spot] if kind == "put" else [k for k in ks if k > spot]
     for k in cands:

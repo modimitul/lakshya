@@ -178,6 +178,21 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.34
+
+- **Last put and call strike** — the scan table has **Last put strike** and **Last call strike** columns (the
+  lowest put / highest call strike with a price today in the loaded NSE prices, with its premium), and the
+  strategy builder shows them as cards. "—" / "needs NSE prices" when the month is not synced.
+- **100%** in *Chance of expiring worthless*: sells the last strike that has a price today (the furthest out).
+  No strike is truly certain — without NSE prices the model uses 99.9%, and the premium there is tiny. The
+  minimum premium is now one NSE tick (₹0.05).
+- **Strategy names as in the Strategy Guide** everywhere in Scans: Naked Put Sell, Naked Call Sell, Bull Put
+  Spread, Bear Call Spread, Bear Put Spread, Bull Call Spread, Iron Condor, Short Strangle, Covered Call.
+  Qualifiers go in brackets: "Bull Put Spread (at support)", "Bear Call Spread (at resistance)",
+  "Naked Put Sell (far OTM)"; large caps: "Naked Put Sell or Bull Put Spread".
+- The builder adds two Strategy Guide strategies: **Iron Butterfly** and **Short Straddle** (sold at the money,
+  the same strike for put and call).
+
 ## What's new in v3.33
 
 - **Stocks Management**

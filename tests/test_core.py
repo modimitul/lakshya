@@ -1419,21 +1419,21 @@ def test_v324_scan_stock_rules():
     assert r["side"] == "put" and r["strike"] < r["spot"] and r["premium_stop"] == round(r["premium"] * 2, 2)
     assert r["spot_stop"] >= r["strike"]                                      # 200 DMA or strike, whichever first
     if r["strategy"] != "Skip":
-        assert r["strategy"].startswith("Naked put") and r["edge"].startswith(("✅", "🟡"))
+        assert r["strategy"].startswith("Naked Put Sell") and r["edge"].startswith(("✅", "🟡"))
     mid = scan_stock("SRF", up, row, large_cap=False, index=False, iv_premium=0.15, today=dt.date(2026, 12, 25))
-    assert mid["strategy"] in ("Bull put spread", "Skip")
+    assert mid["strategy"] in ("Bull Put Spread", "Skip")
     down = _gbm(-0.35, 0.25, seed=4)
     rowd = {"state": dma.STATE_BELOW_FALLING, "dma200": float(down.rolling(200).mean().iloc[-1])}
     d = scan_stock("PIIND", down, rowd, large_cap=True, index=False, iv_premium=0.15, today=dt.date(2026, 12, 25))
-    assert d["side"] == "call" and d["strategy"] in ("Bear call spread", "Skip")   # never a naked stock call
+    assert d["side"] == "call" and d["strategy"] in ("Bear Call Spread", "Skip")   # never a naked stock call
     idx = scan_stock("NIFTY", down, rowd, large_cap=False, index=True, iv_premium=0.15, today=dt.date(2026, 12, 25))
-    assert idx["strategy"] in ("Naked call (far OTM, outside event weeks)", "Skip")
+    assert idx["strategy"] in ("Naked Call Sell (far OTM, outside event weeks)", "Skip")
     flat = scan_stock("X", up, {"state": dma.STATE_BELOW}, large_cap=True, index=False)
     assert flat["strategy"] == "Skip" and "No clear trend" in flat["why"]
     soon = dict(row, next_results=pd.Timestamp("2027-01-05"))
     w = scan_stock("TCS", up, soon, large_cap=True, index=False, iv_premium=0.15, today=dt.date(2026, 12, 25))
     assert w["strategy"] == "Skip" or (w["wait"] and w["edge"].startswith("⏳ Wait — results")
-                                       and w["strategy"].startswith("Naked put"))        # strategy still shown
+                                       and w["strategy"].startswith("Naked Put Sell"))        # strategy still shown
     ix = scan_stock("NIFTY", up, soon, large_cap=False, index=True, iv_premium=0.15, today=dt.date(2026, 12, 25))
     assert not ix.get("wait") and "⏳" not in str(ix["edge"])                          # indices have no results
 
@@ -1467,8 +1467,8 @@ def test_v325_implied_vol_probabilities_and_spreads():
     assert abs(implied_vol(S, 1080.0, tau, c, "call") - 0.22) < 1e-4
     assert implied_vol(S, 1100.0, tau, 50.0, "put") != implied_vol(S, 1100.0, tau, 50.0, "put")   # below intrinsic: NaN
     assert prob_beyond(S, 900, tau, 0.25, "put") > prob_beyond(S, 950, tau, 0.25, "put")
-    lo = quote_metrics(spot=S, strike=K, premium=3.0, tau=tau, hv=0.25, kind="put", strategy="Naked put", dma200=950)
-    hi = quote_metrics(spot=S, strike=K, premium=9.0, tau=tau, hv=0.25, kind="put", strategy="Naked put", dma200=950)
+    lo = quote_metrics(spot=S, strike=K, premium=3.0, tau=tau, hv=0.25, kind="put", strategy="Naked Put Sell", dma200=950)
+    hi = quote_metrics(spot=S, strike=K, premium=9.0, tau=tau, hv=0.25, kind="put", strategy="Naked Put Sell", dma200=950)
     assert hi["iv"] > lo["iv"] and hi["chance_otm"] < lo["chance_otm"]     # a richer premium means a riskier strike
     for m in (lo, hi):
         assert m["pop"] > m["chance_otm"]                                  # breakeven sits beyond the strike
@@ -1476,7 +1476,7 @@ def test_v325_implied_vol_probabilities_and_spreads():
     assert lo["breakeven"] == 917.0 and lo["premium_stop"] == 6.0 and lo["target"] == 1.5
     assert hi["premium_check"].startswith("Rich") and lo["premium_check"].startswith("Thin")
     sp = quote_metrics(spot=S, strike=1080.0, premium=6.0, tau=tau, hv=0.22, kind="call",
-                       strategy="Bear call spread", dma200=1050)
+                       strategy="Bear Call Spread", dma200=1050)
     w = hedge_width(S)
     assert w == 60.0                                                     # candidates go out to 5% of 1,000
     # v3.31: the insurance is the candidate (1100 / 1120 / 1140) with the best reward : risk that keeps at
@@ -1485,10 +1485,10 @@ def test_v325_implied_vol_probabilities_and_spreads():
     gap = sp["hedge_strike"] - 1080.0
     assert 6.0 * 0.25 <= sp["net_credit"] < 6.0 and abs(sp["max_loss"] - (gap - sp["net_credit"])) < 0.02
     assert sp["spot_stop"] == 1050 and sp["breakeven"] == 1086.0
-    naked = quote_metrics(spot=S, strike=K, premium=3.0, tau=tau, hv=0.25, kind="put", strategy="Naked put")
+    naked = quote_metrics(spot=S, strike=K, premium=3.0, tau=tau, hv=0.25, kind="put", strategy="Naked Put Sell")
     assert naked["hedge_strike"] != naked["hedge_strike"]                  # no insurance leg for naked
-    assert "insurance" in strategy_meaning("Bull put spread") and "caps" in strategy_meaning("Bear call spread")
-    assert strategy_meaning("Naked put (buy-list price) or bull put spread").startswith("Sell one put")
+    assert "insurance" in strategy_meaning("Bull Put Spread") and "caps" in strategy_meaning("Bear Call Spread")
+    assert strategy_meaning("Naked Put Sell or Bull Put Spread").startswith("Sell one put")
 
 
 def test_v325_lifetime_high_tracking():
@@ -1684,7 +1684,7 @@ def test_v328_real_prices_drive_strike_premium_and_insurance():
     assert nearer[0] >= pk[0]                                          # a lower target allows a nearer strike
     assert cr.pick_strike(chain, "put", 1050.0, 20 / 252, 0.999) is None
     m = quote_metrics(spot=1050.0, strike=980.0, premium=3.0, tau=20 / 252, hv=0.22, kind="put",
-                      strategy="Bull put spread", hedge_strike=920.0, hedge_premium=0.8)
+                      strategy="Bull Put Spread", hedge_strike=920.0, hedge_premium=0.8)
     assert m["hedge_strike"] == 920.0 and m["net_credit"] == 2.2 and m["max_loss"] == 57.8   # 60 gap − 2.20
 
 
@@ -1737,17 +1737,17 @@ def test_v329_screener_export_and_valuation_strategy():
     assert si.view_of(20, 30, None) == "Cheap vs history"
     kw = dict(state="", held=False, large_cap=True, index=False)
     assert si.strategy_for("Cheap vs history and industry", fno=True, below=False, falling=False, **kw)[0] \
-        == "Naked put (buy-list price) or bull put spread"
+        == "Naked Put Sell or Bull Put Spread"
     assert si.strategy_for("Cheap vs history and industry", fno=True, below=True, falling=True, **kw)[0] == "Wait"
     assert si.strategy_for("Expensive vs history and industry", fno=True, below=True, falling=False, **kw)[0] \
-        == "Bear call spread"
+        == "Bear Call Spread"
     assert si.strategy_for("Expensive vs history and industry", fno=True, below=False, falling=False,
-                           state="", held=True, large_cap=True, index=False)[0] == "Covered call"
+                           state="", held=True, large_cap=True, index=False)[0] == "Covered Call"
     assert si.strategy_for("Expensive vs history and industry", fno=True, below=False, falling=False, **kw)[0] == "Skip"
     mixed = "Cheap vs history, expensive vs industry"
-    assert si.strategy_for(mixed, fno=True, below=True, falling=True, **kw)[0] == "Bear call spread"
-    assert si.strategy_for(mixed, fno=True, below=False, falling=False, **kw)[0] == "Bull put spread"
-    assert si.strategy_for(mixed, fno=True, below=True, falling=False, **kw)[0] == "Iron condor (far OTM)"
+    assert si.strategy_for(mixed, fno=True, below=True, falling=True, **kw)[0] == "Bear Call Spread"
+    assert si.strategy_for(mixed, fno=True, below=False, falling=False, **kw)[0] == "Bull Put Spread"
+    assert si.strategy_for(mixed, fno=True, below=True, falling=False, **kw)[0] == "Iron Condor (far OTM)"
     assert si.strategy_for("Cheap vs history and industry", fno=False, below=False, falling=False, **kw)[0] \
         == "No options (not in F&O)"
 
@@ -1763,22 +1763,22 @@ def test_v329_legs_for_every_strategy():
     c = pd.Series(1000 * np.exp(np.cumsum(rng.normal(0, 0.015, 300))))
     jan, feb = dt.date(2027, 1, 25), dt.date(2027, 2, 23)
     today = dt.date(2026, 12, 30)
-    p = legs.plan("Bull put spread", closes=c, expiry=jan, today=today)
+    p = legs.plan("Bull Put Spread", closes=c, expiry=jan, today=today)
     assert p["kind"] == "put_spread" and p["text"].startswith("Sell ") and " PE ₹" in p["text"] and "+ Buy " in p["text"]
     assert p["source"] == "model" and p["max_loss"] > 0 and p["net"] > 0
     k_sell = float(p["text"].split()[1].replace(",", ""))
     k_buy = float(p["text"].split("+ Buy ")[1].split()[0].replace(",", ""))
     assert k_buy < k_sell                                                       # insurance below the sold put
-    bc = legs.plan("Bear call spread", closes=c, expiry=jan, today=today)
+    bc = legs.plan("Bear Call Spread", closes=c, expiry=jan, today=today)
     assert " CE ₹" in bc["text"] and float(bc["text"].split("+ Buy ")[1].split()[0].replace(",", "")) > \
         float(bc["text"].split()[1].replace(",", ""))
-    later = legs.plan("Bull put spread", closes=c, expiry=feb, today=today)
+    later = legs.plan("Bull Put Spread", closes=c, expiry=feb, today=today)
     assert later["net"] > p["net"]                                              # the later month pays more
-    ic = legs.plan("Iron condor (far OTM)", closes=c, expiry=jan, today=today)
+    ic = legs.plan("Iron Condor (far OTM)", closes=c, expiry=jan, today=today)
     assert ic["text"].count("Sell ") == 2 and ic["text"].count("Buy ") == 2
-    assert legs.plan("Naked put (buy-list price) or bull put spread", closes=c, expiry=jan,
+    assert legs.plan("Naked Put Sell or Bull Put Spread", closes=c, expiry=jan,
                      today=today)["text"].count("Buy ") == 1
-    assert legs.plan("Covered call", closes=c, expiry=jan, today=today)["text"].endswith("against shares you hold")
+    assert legs.plan("Covered Call", closes=c, expiry=jan, today=today)["text"].endswith("against shares you hold")
     for no in ("Skip", "Wait", "No options (not in F&O)", "Not in F&O — no options"):
         assert legs.plan(no, closes=c, expiry=jan, today=today)["text"] == ""
     assert legs.text_for("put_spread", 1130, 3.3, 1080, 1.7, "put") == "Sell 1,130 PE ₹3.30 + Buy 1,080 PE ₹1.70 (net ₹1.60)"
@@ -2149,7 +2149,7 @@ def test_v331_reward_risk_of_the_astral_bear_call_spread_and_a_better_insurance_
     assert abs(fair_reward_risk(90) - 1 / 9) < 1e-9 and fair_reward_risk(None) != fair_reward_risk(None)
     S, tau = 1105.0, 17 / 252
     # the trade from Sensibull: sell 1240 CE ₹4.10, buy 1300 CE ₹2.05, lot 425
-    mx = quote_metrics(spot=S, strike=1240, premium=4.10, tau=tau, hv=0.28, kind="call", strategy="Bear call spread",
+    mx = quote_metrics(spot=S, strike=1240, premium=4.10, tau=tau, hv=0.28, kind="call", strategy="Bear Call Spread",
                        hedge_strike=1300, hedge_premium=2.05)
     assert 90 < mx["pop"] < 93                                                  # Sensibull: 91%
     rk = risk_numbers(spot=S, strike=1240, premium=4.10, kind="call", tau=tau, hv=0.28, pop=mx["pop"],
@@ -2258,7 +2258,7 @@ def test_v331_no_trend_stock_at_support_gets_a_put_spread_below_it():
     assert res["side"] == "put" and res["entry"] == "support"
     assert res["strike"] < sr["support"]                                  # sold below the support
     if res["strategy"] != "Skip":
-        assert res["strategy"] == "Bull put spread at support" and "above support" in res["why"]
+        assert res["strategy"] == "Bull Put Spread (at support)" and "above support" in res["why"]
     assert res["month_rise"] > 0 and res["month_fall"] > 0 and len(res["month_falls"]) >= 6
 
 
@@ -2309,20 +2309,20 @@ def test_v332_builder_places_legs_at_support_resistance_and_uses_nse_prices():
     sr = lv.support_resistance(o, spot)
     us = lv.horizon_moves(o, 20)
     tau = 20 / 252
-    bps = b.default_legs("Bull put spread", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False, sr=sr,
+    bps = b.default_legs("Bull Put Spread", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False, sr=sr,
                          usual=us)
     assert [(x["action"], x["kind"]) for x in bps] == [("Sell", "put"), ("Buy", "put")]
     assert bps[0]["strike"] < sr["support"] and bps[1]["strike"] < bps[0]["strike"] and bps[0]["src"] == "model"
-    bcs = b.default_legs("Bear call spread", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False, sr=sr,
+    bcs = b.default_legs("Bear Call Spread", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False, sr=sr,
                          usual=us)
     # a resistance far above (here ~19%) is not chased; one sitting just past the strike (<= 3%) would be
     assert bcs[0]["strike"] > spot and bcs[1]["strike"] > bcs[0]["strike"]
     assert bcs[0]["strike"] >= sr["resistance"] or sr["resistance"] > bcs[0]["strike"] * 1.03
-    bear = b.default_legs("Bear put spread", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False, sr=sr,
+    bear = b.default_legs("Bear Put Spread", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False, sr=sr,
                           usual=us)
     assert bear[0]["action"] == "Buy" and abs(bear[0]["strike"] - spot) <= 1.0       # at the money
     assert bear[1]["strike"] < bear[0]["strike"]                                    # sold toward the support
-    assert len(b.default_legs("Iron condor", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False,
+    assert len(b.default_legs("Iron Condor", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False,
                               sr=sr, usual=us)) == 4
     # with an NSE chain, listed strikes and their prices are used
     import numpy as np
@@ -2332,11 +2332,11 @@ def test_v332_builder_places_legs_at_support_resistance_and_uses_nse_prices():
                           "p_ltp": np.maximum(0.05, np.exp(-(spot - ks) / 6))})
     for c in ("c_iv", "c_bid", "c_ask", "p_iv", "p_bid", "p_ask"):
         chain[c] = float("nan")
-    np_ = b.default_legs("Naked put", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False, sr=sr,
+    np_ = b.default_legs("Naked Put Sell", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False, sr=sr,
                          usual=us, chain=chain)
     assert np_[0]["src"] == "NSE prices" and np_[0]["strike"] in set(ks)
-    assert b.suggested("Bear call spread", 100, 110) == "Bear call spread"
-    assert b.suggested(None, 100, 90) == "Bull put spread" and b.suggested(None, 100, 110) == "Bear call spread"
+    assert b.suggested("Bear Call Spread", 100, 110) == "Bear Call Spread"
+    assert b.suggested(None, 100, 90) == "Bull Put Spread" and b.suggested(None, 100, 110) == "Bear Call Spread"
 
 
 # ---------------------------------------------------------------- v3.33 lot sizes & F&O list --
@@ -2418,3 +2418,81 @@ def test_v333_fetch_some_adds_one_stock_and_keeps_the_rest(tmp_path, monkeypatch
     assert {"OLDCO", "NEWCO"} <= set(mk.index) and mk.at["OLDCO", "status"] == "OK"
     hist = store.load_frame("_shared", "price_history")
     assert {"OLDCO", "NEWCO"} <= set(hist["stock"])
+
+
+# --------------------------------------------- v3.34 last strikes, 100%, Strategy Guide names --
+def test_v334_last_strike_and_100pct_picks_it():
+    from core import chain_reader as cr
+    from core.option_scan import Z_FOR
+
+    ks = [900.0, 950.0, 1000.0, 1050.0, 1100.0, 1150.0, 1200.0]
+    chain = pd.DataFrame({"strike": ks,
+                          "p_ltp": [float("nan"), 0.40, 2.0, 9.0, float("nan"), float("nan"), float("nan")],
+                          "c_ltp": [float("nan"), float("nan"), float("nan"), 30.0, 8.0, 1.5, float("nan")]})
+    for c in ("c_iv", "c_bid", "c_ask", "p_iv", "p_bid", "p_ask"):
+        chain[c] = float("nan")
+    assert cr.last_strike(chain, "put", 1060.0) == (950.0, 0.40)       # 900 has no price today
+    assert cr.last_strike(chain, "call", 1060.0) == (1150.0, 1.5)      # 1200 has no price today
+    assert cr.last_strike(None, "put", 1060.0) is None
+    k, p, chance = cr.pick_strike(chain, "put", 1060.0, 20 / 252, 1.00)
+    assert (k, p) == (950.0, 0.40) and 0.9 < chance < 1.0              # 100% = the last strike with a price
+    assert Z_FOR[1.00] > Z_FOR[0.95]                                   # without prices: 99.9% in the model
+
+
+def test_v334_strategy_names_follow_the_strategy_guide():
+    from core import builder, option_scan
+    from core import screener_import as si
+    from core.strategies import STRATEGIES as GUIDE
+
+    guide = {g[0] if isinstance(g, (tuple, list)) else g for g in GUIDE}
+    for name in builder.STRATEGIES:
+        assert name in guide, name
+    for name in (option_scan.NAKED_PUT, option_scan.NAKED_CALL, option_scan.BULL_PUT, option_scan.BEAR_CALL):
+        assert name in guide, name
+
+    def base(s):                       # "Bull Put Spread (at support)" / "Naked Put Sell or Bull Put Spread"
+        return [x.split(" (")[0].strip() for x in s.split(" or ")]
+
+    o = __import__("tests.test_core", fromlist=["_range_ohlc"])._range_ohlc().iloc[:-30]
+    from core import levels as lv
+
+    closes = o.set_index("date")["close"]
+    sr = lv.support_resistance(o, float(closes.iloc[-1]))
+    res = option_scan.scan_stock("RANGE", closes, {"state": "Below a rising 200 DMA", "dma200": 110.0,
+                                                   "next_results": None}, large_cap=False, index=False, sr=sr,
+                                 usual=lv.horizon_moves(o, 20), monthly=lv.monthly_moves(o))
+    if res["strategy"] not in ("Skip", "Wait"):
+        assert all(b in guide for b in base(res["strategy"])), res["strategy"]
+    for view in ("cheap", "expensive", "mixed"):
+        for below in (True, False):
+            for falling in (True, False):
+                s_, _why = si.strategy_for(view, fno=True, state="", below=below, falling=falling, held=True,
+                                           large_cap=True, index=False)
+                if s_ not in ("Skip", "Wait", "No options (not in F&O)"):
+                    assert all(b in guide for b in base(s_)), s_
+    assert option_scan.strategy_short("Bull Put Spread (at support)").startswith("Sell this put")
+    assert option_scan.strategy_meaning("Naked Put Sell or Bull Put Spread").startswith("Sell one put")
+    assert option_scan.is_far_otm("Bull Put Spread (far OTM)") and not option_scan.is_far_otm(
+        "Naked Call Sell (far OTM, outside event weeks)")
+
+
+def test_v334_builder_short_straddle_and_iron_butterfly():
+    from core import builder as b
+    from core import levels as lv
+
+    o = __import__("tests.test_core", fromlist=["_range_ohlc"])._range_ohlc().iloc[:-30]
+    closes = o.set_index("date")["close"]
+    spot = float(closes.iloc[-1])
+    sr, us, tau = lv.support_resistance(o, spot), lv.horizon_moves(o, 20), 20 / 252
+    st_ = b.default_legs("Short Straddle", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False, sr=sr,
+                         usual=us)
+    assert [(x["action"], x["kind"]) for x in st_] == [("Sell", "put"), ("Sell", "call")]
+    assert st_[0]["strike"] == st_[1]["strike"] and abs(st_[0]["strike"] - spot) <= 1.0     # same ATM strike
+    ev = b.evaluate(st_, spot=spot, tau=tau)
+    assert ev["max_loss"] == float("inf") and len(ev["breakevens"]) == 2
+    fly = b.default_legs("Iron Butterfly", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False, sr=sr,
+                         usual=us)
+    assert [x["action"] for x in fly] == ["Sell", "Buy", "Sell", "Buy"]
+    assert fly[0]["strike"] == fly[2]["strike"] and fly[1]["strike"] < fly[0]["strike"] < fly[3]["strike"]
+    ev = b.evaluate(fly, spot=spot, tau=tau)
+    assert 0 < ev["max_loss"] < float("inf") and ev["net"] > 0

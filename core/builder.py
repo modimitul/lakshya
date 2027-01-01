@@ -20,44 +20,50 @@ import pandas as pd
 
 from . import chain_reader as cr
 from . import levels as lv
-from .option_scan import (RATE, TRADING_DAYS, best_hedge, bs_price, current_setup, implied_vol, round_strike,
-                          strike_step)
+from .option_scan import RATE, TRADING_DAYS, best_hedge, bs_price, current_setup, implied_vol, strike_step
 
-STRATEGIES = ["Naked put", "Naked call", "Bull put spread", "Bear call spread", "Bear put spread",
-              "Bull call spread", "Iron condor", "Short strangle", "Covered call"]
+# names as in the Strategy Guide (core/strategies.py)
+STRATEGIES = ["Naked Put Sell", "Naked Call Sell", "Bull Put Spread", "Bear Call Spread", "Bear Put Spread",
+              "Bull Call Spread", "Iron Condor", "Iron Butterfly", "Short Strangle", "Short Straddle", "Covered Call"]
 
 MEANING = {
-    "Naked put": "Sell a put below support. Keep the premium if the price stays above the strike. No cap on the "
-                 "loss below it — only on stocks you would happily own at the strike.",
-    "Naked call": "Sell a call above resistance. Keep the premium if the price stays below the strike. No cap on "
-                  "the loss above it.",
-    "Bull put spread": "Sell a put below support and buy a lower put as insurance. Keep the net premium if the price "
+    "Naked Put Sell": "Sell a put below support. Keep the premium if the price stays above the strike. No cap on the "
+                      "loss below it — only on stocks you would happily own at the strike.",
+    "Naked Call Sell": "Sell a call above resistance. Keep the premium if the price stays below the strike. No cap on "
+                       "the loss above it.",
+    "Bull Put Spread": "Sell a put below support and buy a lower put as insurance. Keep the net premium if the price "
                        "stays above the sold strike; the loss is capped at the gap minus the net premium.",
-    "Bear call spread": "Sell a call above resistance and buy a higher call as insurance. Keep the net premium if the "
+    "Bear Call Spread": "Sell a call above resistance and buy a higher call as insurance. Keep the net premium if the "
                         "price stays below the sold strike; the loss is capped.",
-    "Bear put spread": "Buy a put near the price and sell a lower put at support. Pays when the price falls toward "
+    "Bear Put Spread": "Buy a put near the price and sell a lower put at support. Pays when the price falls toward "
                        "the support; costs a net premium (the most you can lose).",
-    "Bull call spread": "Buy a call near the price and sell a higher call at resistance. Pays when the price rises "
+    "Bull Call Spread": "Buy a call near the price and sell a higher call at resistance. Pays when the price rises "
                         "toward the resistance; costs a net premium (the most you can lose).",
-    "Iron condor": "A bull put spread below support plus a bear call spread above resistance. Keeps both premiums "
+    "Iron Condor": "A Bull Put Spread below support plus a Bear Call Spread above resistance. Keeps both premiums "
                    "if the price stays between the sold strikes; the loss is capped on each side.",
-    "Short strangle": "Sell a put below support and a call above resistance. Keeps both premiums if the price stays "
+    "Iron Butterfly": "Sell a put and a call at the money and buy a put and a call further out as insurance. Big "
+                      "premium, but only a narrow range pays in full; the loss is capped.",
+    "Short Strangle": "Sell a put below support and a call above resistance. Keeps both premiums if the price stays "
                       "between them; no cap on the loss on either side.",
-    "Covered call": "Own the shares and sell a call above resistance. Extra income; the shares are called away above "
+    "Short Straddle": "Sell a put and a call at the money. The biggest premium, but any move eats into it; no cap on "
+                      "the loss on either side.",
+    "Covered Call": "Own the shares and sell a call above resistance. Extra income; the shares are called away above "
                     "the strike.",
 }
 
 # legs of each strategy: (action, kind, role). action: Sell / Buy / Own. role: short, wing, atm, target
 LEGS = {
-    "Naked put": [("Sell", "put", "short")],
-    "Naked call": [("Sell", "call", "short")],
-    "Bull put spread": [("Sell", "put", "short"), ("Buy", "put", "wing")],
-    "Bear call spread": [("Sell", "call", "short"), ("Buy", "call", "wing")],
-    "Bear put spread": [("Buy", "put", "atm"), ("Sell", "put", "target")],
-    "Bull call spread": [("Buy", "call", "atm"), ("Sell", "call", "target")],
-    "Iron condor": [("Sell", "put", "short"), ("Buy", "put", "wing"), ("Sell", "call", "short"), ("Buy", "call", "wing")],
-    "Short strangle": [("Sell", "put", "short"), ("Sell", "call", "short")],
-    "Covered call": [("Own", "stock", "shares"), ("Sell", "call", "short")],
+    "Naked Put Sell": [("Sell", "put", "short")],
+    "Naked Call Sell": [("Sell", "call", "short")],
+    "Bull Put Spread": [("Sell", "put", "short"), ("Buy", "put", "wing")],
+    "Bear Call Spread": [("Sell", "call", "short"), ("Buy", "call", "wing")],
+    "Bear Put Spread": [("Buy", "put", "atm"), ("Sell", "put", "target")],
+    "Bull Call Spread": [("Buy", "call", "atm"), ("Sell", "call", "target")],
+    "Iron Condor": [("Sell", "put", "short"), ("Buy", "put", "wing"), ("Sell", "call", "short"), ("Buy", "call", "wing")],
+    "Iron Butterfly": [("Sell", "put", "atm"), ("Buy", "put", "wing"), ("Sell", "call", "atm"), ("Buy", "call", "wing")],
+    "Short Strangle": [("Sell", "put", "short"), ("Sell", "call", "short")],
+    "Short Straddle": [("Sell", "put", "atm"), ("Sell", "call", "atm")],
+    "Covered Call": [("Own", "stock", "shares"), ("Sell", "call", "short")],
 }
 
 
@@ -66,10 +72,10 @@ def suggested(scan_strategy: str | None, spot: float, dma200: float) -> str:
     from . import legs as _legs
 
     kind = _legs.kind_of(scan_strategy or "")
-    return {"naked_put": "Naked put", "put_spread": "Bull put spread", "put_or_spread": "Bull put spread",
-            "call_spread": "Bear call spread", "naked_call": "Naked call", "condor": "Iron condor",
-            "covered_call": "Covered call"}.get(kind) or (
-        "Bull put spread" if (dma200 == dma200 and spot >= dma200) or dma200 != dma200 else "Bear call spread")
+    return {"naked_put": "Naked Put Sell", "put_spread": "Bull Put Spread", "put_or_spread": "Bull Put Spread",
+            "call_spread": "Bear Call Spread", "naked_call": "Naked Call Sell", "condor": "Iron Condor",
+            "covered_call": "Covered Call"}.get(kind) or (
+        "Bull Put Spread" if (dma200 == dma200 and spot >= dma200) or dma200 != dma200 else "Bear Call Spread")
 
 
 # ------------------------------------------------------------------ prices --
@@ -145,8 +151,8 @@ def default_legs(strategy: str, *, closes: pd.Series, spot: float, tau: float, p
             sig = sig if sig == sig else sig_model
             k, _p, _src = best_hedge(spot=spot, strike=k_s, premium=p_s, tau=tau, kind=kind, sigma=sig, index=index,
                                      chain=chain)
-        elif role == "atm":
-            k = _nearest(ks, spot) if ks else round_strike(spot, spot, kind, index)
+        elif role == "atm":                            # the strike nearest the price (same for put and call)
+            k = _nearest(ks, spot) if ks else round(spot / step) * step
         else:                                          # target: the level the price is expected to reach
             if kind == "put":
                 lvl = (sr or {}).get("support", float("nan"))
@@ -163,8 +169,8 @@ def default_legs(strategy: str, *, closes: pd.Series, spot: float, tau: float, p
             if atm == atm and ((kind == "put" and k >= atm) or (kind == "call" and k <= atm)):
                 k = atm - step if kind == "put" else atm + step
         p, src = leg_premium(kind, k, chain=chain, spot=spot, tau=tau, sigma=sig_model)
-        if role == "short":
-            short[kind] = (k, p)
+        if action == "Sell":
+            short[kind] = (k, p)                       # the sold leg an insurance leg is bought against
         out.append({"action": action, "kind": kind, "role": role, "strike": float(k), "premium": p, "src": src})
     return out
 
