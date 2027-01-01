@@ -2868,3 +2868,116 @@ def test_v332_month_dropdown_stock_search_and_strategy_builder(monkeypatch):
     at.run()
     assert any("No F&O stock matches" in w.value for w in at.warning)
     assert at.selectbox(key="scan_stock").value == "All stocks"
+
+
+def test_v333_stocks_add_form_fno_tab_untick_and_lot_sizes(monkeypatch):
+    import pandas as pd
+
+    from core import dma, dma_job, lots, store
+
+    fetched = []
+    monkeypatch.setattr(dma_job, "fetch_some", lambda names, **k: (fetched.extend(names) or
+                                                                   {"ok": list(names), "failed": {}}))
+    store.save_frame("_shared", "stocks", pd.DataFrame({
+        "stock": ["TCS", "SRF"], "sector": ["IT", "CHEM"], "marketcap": ["Large cap", "Mid cap"], "note": ["", ""],
+        "ticker": ["", ""], "fno": [True, False]}))
+    store.save_frame("owner", "trades", pd.DataFrame({
+        "month": pd.to_datetime(["2026-11-01"]), "stock": ["SRF"], "type": ["Naked Put Sell"], "qty": [375],
+        "buy": [5.0], "sell": [12.0], "buy_date": pd.to_datetime(["2026-11-20"]),
+        "sale_date": pd.to_datetime(["2026-11-05"]), "brokerage": [0.0], "gross_profit": [2625.0]}))
+    at = app("screens/stocks.py")
+    # 1. add a new F&O stock with the form: saved, lot kept, prices fetched at once
+    next(t for t in at.text_input if t.label == "Stock name").set_value("tata motors")
+    next(n for n in at.number_input if n.label == "Lot size (optional)").set_value(1425)
+    next(b for b in at.button if b.label == "Add stock").click()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    sl = store.load_frame("_shared", "stocks").set_index("stock")
+    assert "TATA MOTORS" in sl.index and bool(sl.at["TATA MOTORS", "fno"])
+    assert lots.get("TATA MOTORS") == (1425.0, "you") and fetched == ["TATA MOTORS"]
+    assert any("Added TATA MOTORS (F&O)" in s_.value for s_ in at.success)
+    # 2. the F&O tab lists ticked and traded stocks with their lot sizes
+    fed = next(e for e in at.get("data_editor") if "Lot size" in e.value.columns)
+    fv = fed.value.set_index("Stock")
+    assert {"TCS", "SRF", "TATA MOTORS"} <= set(fv.index)
+    assert fv.at["SRF", "Why F&O"] == "you traded its F&O" and fv.at["TATA MOTORS", "Lot size"] == 1425
+    # 3. untick SRF (traded) and set TCS's lot; add a new F&O stock as a row
+    rows = list(fed.value["Stock"])
+    at.session_state[fed.key] = {"edited_rows": {rows.index("SRF"): {"F&O": False},
+                                                 rows.index("TCS"): {"Lot size": 175}},
+                                 "added_rows": [{"Stock": "polycab", "F&O": True, "Lot size": 125}], "deleted_rows": []}
+    next(b for b in at.button if b.key == "stocks_fno_save").click()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    sl = store.load_frame("_shared", "stocks").set_index("stock")
+    assert not bool(sl.at["SRF", "fno"]) and bool(sl.at["SRF", "fno_manual"])
+    assert bool(sl.at["POLYCAB", "fno"]) and lots.get("POLYCAB") == (125.0, "you") and lots.get("TCS")[0] == 175
+    fno = dma.fno_stocks(store.load_frame("_shared", "stocks"), [store.load_frame("owner", "trades")])
+    assert "SRF" not in fno and {"TCS", "POLYCAB", "TATA MOTORS"} <= fno          # the untick sticks
+    # ...also on the next visit, in both tabs
+    at2 = app("screens/stocks.py")
+    main = next(e for e in at2.get("data_editor") if "Ticker" in e.value.columns)
+    assert not bool(main.value.set_index("Stock").at["SRF", "F&O"])
+    fed2 = next(e for e in at2.get("data_editor") if "Lot size" in e.value.columns)
+    assert "SRF" not in set(fed2.value["Stock"]) and "POLYCAB" in set(fed2.value["Stock"])
+    # ticking it again in the main grid brings it back
+    pos = list(main.value["Stock"]).index("SRF")
+    at2.session_state[main.key] = {"edited_rows": {str(pos): {"F&O": True}}, "added_rows": [], "deleted_rows": []}
+    next(b for b in at2.button if b.label == "Save list").click()
+    at2.run()
+    assert "SRF" in dma.fno_stocks(store.load_frame("_shared", "stocks"), [store.load_frame("owner", "trades")])
+
+
+def test_v333_builder_lot_quantity_multiplies_the_amounts(monkeypatch):
+    import streamlit as st
+
+    import core.option_scan as osc
+    from core import lots
+
+    st.cache_data.clear()
+    _v323_setup(monkeypatch)
+
+    def fake_scan(stock, closes, row, **kw):
+        return {"stock": stock, "state": "Pullback in an uptrend", "strategy": "Bull put spread", "side": "put",
+                "edge": osc.EDGE_STRONG, "why": "test", "spot": float(closes.iloc[-1]), "hv": 25.0, "strike": 120.0,
+                "premium": 1.2, "prob_otm": 91.0, "tau": kw["horizon"] / 252, "index": False, "dma200": 125.0,
+                "wait": False, "prob_used": 0.90, "bt_trades": 120, "bt_win_rate": 82.0, "bt_expiry_win_rate": 90.0,
+                "bt_avg_win": 0.6, "bt_avg_loss": -1.4, "bt_expectancy": 0.2, "bt_expectancy_pct_prem": 18.0}
+
+    monkeypatch.setattr(osc, "scan_stock", fake_scan)
+    lots.remember_many({"REDCO": 500}, "Kotak Neo")
+    at = app("screens/scans.py")
+    next(b for b in at.button if b.key == "dma_fetch_now").click()
+    at.run()
+    at.number_input(key="os_ath_drop").set_value(0)
+    at.run()
+    at.selectbox(key="scan_stock").set_value("REDCO")
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.number_input(key="sb_lot_REDCO").value == 500                       # from Kotak Neo
+    at.selectbox(key="sb_strategy_REDCO").set_value("Bear put spread")
+    at.run()
+    v = next(e for e in at.get("data_editor") if "Leg" in e.value.columns).value
+    buy_k, sell_k = float(v.iloc[0]["Strike"]), float(v.iloc[1]["Strike"])
+    debit = float(v.iloc[0]["Premium"]) - float(v.iloc[1]["Premium"])
+    net = v.iloc[2]
+    assert net["Max Loss"] == f"₹{debit * 500:,.0f} / lot"
+    assert net["Max Profit"] == f"₹{(buy_k - sell_k - debit) * 500:,.0f} / lot"
+    assert net["Stop Loss"].startswith(f"₹{round(0.5 * debit, 2) * 500:,.0f} / lot")      # half the debit paid
+    assert net["Profit"].split(" / lot")[0].startswith("₹")
+    # type another lot quantity: amounts follow, and it is kept (for every owner) until reset
+    at.number_input(key="sb_lot_REDCO").set_value(250)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    net2 = next(e for e in at.get("data_editor") if "Leg" in e.value.columns).value.iloc[2]
+    assert net2["Max Loss"] == f"₹{debit * 250:,.0f} / lot"
+    assert lots.get("REDCO") == (250.0, "you")
+    assert any("typed by you" in c.value for c in at.caption)
+    next(b for b in at.button if b.key == "sb_lot_reset_REDCO").click()
+    at.run()
+    assert at.number_input(key="sb_lot_REDCO").value == 500 and lots.get("REDCO") == (500.0, "Kotak Neo")
+    # the main scan table uses the saved lot size for its per-lot columns
+    at.selectbox(key="scan_stock").set_value("All stocks")
+    at.run()
+    ed = next(e for e in at.get("data_editor") if "Premium" in e.value.columns and "Strikes" in e.value.columns)
+    assert _scan_row(ed, "REDCO")["Lot"] == "500"

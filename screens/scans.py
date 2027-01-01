@@ -527,6 +527,29 @@ def _apply_builder_edits() -> None:
     state.bump("sb_ver")
 
 
+def _lot_typed(stock: str, key: str) -> None:
+    """The lot quantity was changed in the builder: keep it (for every owner) until reset."""
+    from core import lots as _lots
+
+    v = pd.to_numeric(st.session_state.get(key), errors="coerce")
+    if pd.notna(v) and v > 0:
+        _lots.set_lot(stock, v, _lots.YOU)
+    else:
+        if _lots.get(stock)[1] == _lots.YOU:
+            _lots.clear(stock)
+        back, _src = _lots.best(stock, live=False)
+        st.session_state[key] = int(back) if back == back else None
+
+
+def _lot_reset(stock: str, key: str) -> None:
+    """Forget a typed lot quantity and ask Kotak Neo again."""
+    from core import lots as _lots
+
+    _lots.clear(stock)
+    back, _src = _lots.best(stock, live=True)
+    st.session_state[key] = int(back) if back == back else None
+
+
 def _strategy_builder(stock: str, expiry, *, history: pd.DataFrame, market: pd.DataFrame, chains: pd.DataFrame,
                       res: pd.DataFrame, prob: float, ivp: float, decay: float, stop: float, index: bool, today) -> None:
     """One stock: its support / resistance and usual monthly range, a strategy to pick, and a row per leg with
@@ -535,6 +558,7 @@ def _strategy_builder(stock: str, expiry, *, history: pd.DataFrame, market: pd.D
     from core import dma as _dma
     from core import expiry as _exp
     from core import levels as _lv
+    from core import lots as _lots
     from core.chain_reader import CHAIN_COLUMNS
 
     st.markdown(f"##### 🧮 {stock} — support, resistance and a strategy for {expiry:%b-%Y} (expires {expiry:%d-%b})")
@@ -555,9 +579,12 @@ def _strategy_builder(stock: str, expiry, *, history: pd.DataFrame, market: pd.D
     sr = _lv.support_resistance(ohlc, spot)
     mon = _lv.monthly_moves(ohlc)
     usual = _lv.horizon_moves(ohlc, sessions)
-    lot = float("nan")
+    chain_lot = float("nan")
     if ctab is not None and "lot" in ch.columns and pd.to_numeric(ch["lot"], errors="coerce").notna().any():
-        lot = float(pd.to_numeric(ch["lot"], errors="coerce").dropna().iloc[0])
+        chain_lot = float(pd.to_numeric(ch["lot"], errors="coerce").dropna().iloc[0])
+    tried = st.session_state.setdefault("lot_tried", set())
+    lot0, lot_src = _lots.best(stock, chain_lot=chain_lot, live=stock not in tried)
+    tried.add(stock)
 
     # levels
     c = st.columns(6)
@@ -600,10 +627,26 @@ def _strategy_builder(stock: str, expiry, *, history: pd.DataFrame, market: pd.D
     skey = f"sb_strategy_{stock}"
     if st.session_state.get(skey) not in _b.STRATEGIES:
         st.session_state[skey] = sugg
-    strat = st.selectbox("Strategy", _b.STRATEGIES, key=skey,
+    g1, g2 = st.columns([3, 1])
+    strat = g1.selectbox("Strategy", _b.STRATEGIES, key=skey,
                          format_func=lambda x: x + ("  ·  suggested by the scan" if x == sugg and not scan_row.empty
                                                     else "  ·  suits the trend" if x == sugg else ""))
-    st.caption(_b.MEANING[strat])
+    lkey = f"sb_lot_{stock}"
+    if lkey not in st.session_state:
+        st.session_state[lkey] = int(lot0) if lot0 == lot0 else None
+    g2.number_input("Lot quantity", min_value=1, step=1, key=lkey, on_change=_lot_typed, args=(stock, lkey),
+                    placeholder="shares per lot",
+                    help="Shares in one F&O lot — filled from Kotak Neo (or the synced NSE prices) and editable. "
+                         "Profit, Stop Loss, Max Profit and Max Loss are worked out for this quantity.")
+    lot_v = pd.to_numeric(st.session_state.get(lkey), errors="coerce")
+    lot = float(lot_v) if pd.notna(lot_v) and lot_v > 0 else float("nan")
+    src_now = _lots.get(stock)[1]
+    st.caption(_b.MEANING[strat] + "  \n" + (
+        f"Lot quantity {lot:,.0f} — " + ("typed by you" if src_now == _lots.YOU else lot_src or "saved") + "."
+        if lot == lot else "Type the lot quantity (shares per lot) to see rupee amounts — Kotak Neo fills it when "
+                           "connected."))
+    if src_now == _lots.YOU:
+        g2.button("↺ Use Kotak Neo's lot", key=f"sb_lot_reset_{stock}", on_click=_lot_reset, args=(stock, lkey))
 
     _apply_builder_edits()
     legs = _b.default_legs(strat, closes=closes, spot=spot, tau=tau, prob=prob, ivp=ivp, index=index, sr=sr,
@@ -718,8 +761,8 @@ def _strategy_builder(stock: str, expiry, *, history: pd.DataFrame, market: pd.D
     rr = (f" · Reward : risk 1 : {ev['max_loss'] / ev['max_profit']:,.1f}"
           if ev["max_profit"] == ev["max_profit"] and ev["max_loss"] == ev["max_loss"] and 0 < ev["max_profit"] < float("inf")
           and ev["max_loss"] < float("inf") else "")
-    b2.caption((f"Lot {lot:,.0f} (from the synced NSE prices)." if lot == lot else
-                "Per share — the lot size comes with the Kotak Neo / Upstox sync.")
+    b2.caption((f"Amounts for one lot of {lot:,.0f} shares (premiums are per share)." if lot == lot else
+                "Per share — type the lot quantity above for rupee amounts.")
                + rr + " Strikes follow the scan's rules: sold puts below support, sold calls above resistance, beyond "
                "the usual move by expiry. Not advice.")
 
@@ -900,6 +943,9 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
         trade["_rank"] = trade["stock"].map({k: i for i, k in enumerate(rank.index)})
         trade = trade.sort_values(["_rank", "expiry"]).reset_index(drop=True)
         rows, meta_rows, kept, hidden, below_floor, too_small = [], [], [], 0, 0, 0
+        from core import lots as _lots_mod
+
+        saved_lots = _lots_mod.all_lots()
 
         def _money(v_share, lot_v, signed=False):
             if not (v_share == v_share):
@@ -1021,6 +1067,9 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
             lot = (pd.to_numeric(ch["lot"], errors="coerce").dropna().iloc[0]
                    if ctab is not None and "lot" in ch.columns and pd.to_numeric(ch["lot"], errors="coerce").notna().any()
                    else None)
+            if lot is None:                                   # lot size saved from Kotak Neo or typed by you
+                lot_saved = saved_lots.get(str(r["stock"]).upper(), {}).get("lot")
+                lot = float(lot_saved) if lot_saved else None
             rk = risk_numbers(spot=spot, strike=strike, premium=prem, kind=side, tau=tau, hv=hv, pop=mx["pop"],
                               hedge_strike=mx["hedge_strike"] if pd.notna(mx["hedge_strike"]) else None,
                               hedge_premium=mx["hedge_premium"] if pd.notna(mx["hedge_premium"]) else None,

@@ -68,6 +68,22 @@ def run(dry_run: bool = False, fetcher=None, pause: float = 0.6, results_fetcher
     return summary
 
 
+def fetch_some(names: list[str], *, fetcher=None, pause: float = 0.3, searcher=None, ath_fetcher=None,
+               results_fetcher=None) -> dict:
+    """Fetch prices and the 200 DMA for just these stocks now (e.g. ones just added in Stocks Management) so
+    they show up in Scans without waiting for the evening run. Other stocks keep their rows."""
+    stock_list = store.load_frame(SHARED, "stocks")
+    market, summary = refresh(names, store.load_frame(SHARED, "market_dma"), fetcher=fetcher, pause=pause,
+                              results_fetcher=results_fetcher, tickers=listed_tickers(stock_list), searcher=searcher,
+                              ath_fetcher=ath_fetcher)
+    histories = summary.pop("histories", {})
+    store.save_frame(SHARED, "market_dma", market)
+    if histories:
+        store.save_frame(SHARED, "price_history", histories_to_frame(histories, store.load_frame(SHARED, "price_history")))
+    summary["tickers_filled"] = fill_listed_tickers(stock_list, market)
+    return summary
+
+
 def option_provider():
     """The broker module used for the daily option-price sync: Kotak Neo when its token is saved, else
     Upstox when its token is saved, else None."""

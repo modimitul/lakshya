@@ -178,6 +178,25 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.33
+
+- **Stocks Management**
+  - **➕ Add a stock (or change one)** form: name, NSE ticker (optional), sector, marketcap, **F&O**, **lot size**,
+    note. A new stock's prices and 200 DMA are fetched straight away, so it shows up in Scans without
+    waiting for the evening run (up to 10 at a time; the rest come in the evening).
+  - New tab **F&O stocks & lot sizes**: every stock the option scans work on, with its lot size and where it
+    came from. Untick **F&O** (or delete the row) to take a stock out, add a row for a new F&O stock, type a
+    lot size to set it by hand (clear it to go back to Kotak Neo's) — then **Save F&O list**. **Fetch lot sizes
+    from Kotak Neo** fills them all (lot sizes you typed are kept).
+  - **Unticking F&O now sticks** — before, a stock you had traded options on was ticked again automatically.
+    Ticking it again brings it back. (Saved as `fno_manual` in the stock list.)
+- **Strategy builder — Lot quantity**: an editable box next to the strategy, filled from Kotak Neo by default
+  (the synced NSE prices carry the lot size; otherwise one quick call to Kotak Neo, saved for next time).
+  **Profit, Stop Loss, Max Profit and Max Loss** are premium × lot quantity (premiums stay per share, as your
+  broker shows them). A quantity you type is kept for everyone until **↺ Use Kotak Neo's lot**.
+- The evening Kotak Neo / Upstox sync saves each stock's lot size; the main scan table's per-lot columns use
+  the saved lot size when the month's prices are not synced.
+
 ## What's new in v3.32
 
 - **Month to deploy** — one dropdown at the top of the option-selling scan picks the expiry month (next month

@@ -2337,3 +2337,84 @@ def test_v332_builder_places_legs_at_support_resistance_and_uses_nse_prices():
     assert np_[0]["src"] == "NSE prices" and np_[0]["strike"] in set(ks)
     assert b.suggested("Bear call spread", 100, 110) == "Bear call spread"
     assert b.suggested(None, 100, 90) == "Bull put spread" and b.suggested(None, 100, 110) == "Bear call spread"
+
+
+# ---------------------------------------------------------------- v3.33 lot sizes & F&O list --
+def test_v333_lot_sizes_priority_and_kotak(tmp_path, monkeypatch):
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core import kotak, lots
+
+    v0, src0 = lots.best("RELIANCE", live=False)
+    assert v0 != v0 and src0 == ""                                               # nothing known yet
+    assert lots.best("RELIANCE", chain_lot=500, live=False) == (500.0, "synced NSE prices")
+    assert lots.get("RELIANCE")[0] == 500.0                                       # remembered
+    lots.set_lot("RELIANCE", 250)
+    assert lots.best("RELIANCE", chain_lot=500, live=False) == (250.0, "typed by you")   # yours wins
+    assert lots.remember_many({"RELIANCE": 505, "TCS": 175}, "Kotak Neo") == 1          # yours not overwritten
+    assert lots.get("RELIANCE") == (250.0, "you") and lots.get("TCS") == (175.0, "Kotak Neo")
+    lots.clear("RELIANCE")                                                       # back to the broker's
+    assert lots.get("RELIANCE") == (505.0, "Kotak Neo")
+    lots.clear("RELIANCE")
+    assert lots.get("RELIANCE")[1] == ""
+    # ask Kotak Neo (fake responses in the documented shape): lot 500 from the nearest chain
+    Http, calls = _kotak_fakes()
+    v1 = lots.from_kotak("RELIANCE", http=Http())
+    assert v1 != v1 and not calls                                                # no token: not even asked
+    kotak.save_token("k" * 36)
+    assert lots.from_kotak("RELIANCE", http=Http()) == 500.0 and lots.get("RELIANCE") == (500.0, "Kotak Neo")
+    assert calls[-1][1]["count"] == 10                                           # a narrow chain is enough
+    assert lots.best("INFY", live=True, http=Http()) == (500.0, "Kotak Neo (just now)")
+    # quick calls (someone waiting on the page): one try, short timeout
+    seen = []
+
+    class Slow:
+        def get(self, url, params=None, headers=None, timeout=None):
+            seen.append(timeout)
+            raise ConnectionError("down")
+
+    v2 = lots.from_kotak("WIPRO", http=Slow())
+    assert v2 != v2 and seen == [kotak.QUICK_TIMEOUT]                            # one try, short timeout
+
+
+def test_v333_kotak_sync_saves_lot_sizes(tmp_path, monkeypatch):
+    import datetime as dt
+
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core import kotak, lots
+
+    monkeypatch.setattr(kotak.time, "sleep", lambda s: None)
+    kotak.save_token("k" * 36)
+    Http, _calls = _kotak_fakes()
+    lots.set_lot("INFY", 400)
+    kotak.sync(["RELIANCE", "INFY"], [dt.date(2027, 1, 25)], http=Http(), today=dt.date(2026, 12, 31))
+    assert lots.get("RELIANCE") == (500.0, "Kotak Neo") and lots.get("INFY") == (400.0, "you")
+
+
+def test_v333_fno_untick_by_hand_sticks_even_for_traded_stocks():
+    from core import dma
+
+    sl = pd.DataFrame({"stock": ["SRF", "TCS", "INFY"], "fno": [False, True, False],
+                       "fno_manual": [True, False, False]})
+    trades = pd.DataFrame({"stock": ["SRF", "INFY"], "type": ["Naked Put Sell", "Naked Put Sell"]})
+    assert dma.fno_stocks(sl, [trades]) == {"TCS", "INFY"}        # SRF unticked by hand stays out
+    assert dma.fno_stocks(sl.drop(columns="fno_manual"), [trades]) == {"TCS", "INFY", "SRF"}
+
+
+def test_v333_fetch_some_adds_one_stock_and_keeps_the_rest(tmp_path, monkeypatch):
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core import dma_job, store
+
+    prices = {"OLDCO.NS": [100.0] * 260, "NEWCO.NS": [50.0] * 250 + [55.0] * 10}
+
+    def fake(sym):
+        return _closes(prices[sym]) if sym in prices else pd.Series(dtype=float)
+
+    store.save_frame("_shared", "stocks", pd.DataFrame({"stock": ["OLDCO", "NEWCO"], "ticker": ["", ""],
+                                                        "fno": [True, True]}))
+    dma_job.fetch_some(["OLDCO"], fetcher=fake, pause=0, results_fetcher=lambda s: pd.NaT, searcher=lambda q: [])
+    s = dma_job.fetch_some(["NEWCO"], fetcher=fake, pause=0, results_fetcher=lambda s: pd.NaT, searcher=lambda q: [])
+    assert s["ok"] == ["NEWCO"]
+    mk = store.load_frame("_shared", "market_dma").set_index("stock")
+    assert {"OLDCO", "NEWCO"} <= set(mk.index) and mk.at["OLDCO", "status"] == "OK"
+    hist = store.load_frame("_shared", "price_history")
+    assert {"OLDCO", "NEWCO"} <= set(hist["stock"])

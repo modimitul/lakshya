@@ -705,18 +705,24 @@ def watch_universe(stocks_list: pd.DataFrame | None) -> list[str]:
 
 def fno_stocks(stocks_list: pd.DataFrame | None, trades_frames: list | None = None) -> set[str]:
     """Stocks with futures & options: ticked F&O in Stocks Management, plus every underlying that
-    appears in a futures or options trade in any Trading Book."""
+    appears in a futures or options trade in any Trading Book — unless F&O was unticked by hand
+    (fno_manual) in Stocks Management."""
     out: set[str] = set()
+    manual_off: set[str] = set()                 # unticked by hand in Stocks Management: stays off
+    truthy = (lambda v: str(v).strip().lower() in ("true", "yes", "y", "1", "✓"))
     if stocks_list is not None and not stocks_list.empty and "fno" in stocks_list.columns:
-        flag = stocks_list["fno"].map(lambda v: str(v).strip().lower() in ("true", "yes", "y", "1", "✓"))
+        flag = stocks_list["fno"].map(truthy)
         out |= {str(x).strip().upper() for x in stocks_list.loc[flag, "stock"]}
+        if "fno_manual" in stocks_list.columns:
+            man = stocks_list["fno_manual"].map(truthy)
+            manual_off = {str(x).strip().upper() for x in stocks_list.loc[man & ~flag, "stock"]}
     from .categories import trade_category
     for tr in trades_frames or []:
         if tr is None or tr.empty or "stock" not in tr.columns or "type" not in tr.columns:
             continue
         cat = tr.apply(trade_category, axis=1)
         out |= {str(x).strip().upper() for x in tr.loc[cat == "Futures & Options", "stock"] if str(x).strip()}
-    return out
+    return out - manual_off
 
 
 def large_caps(stocks_list: pd.DataFrame | None) -> set[str]:

@@ -287,6 +287,9 @@ def sync(stocks: list[str], months: list[dt.date], *, stock_list: pd.DataFrame |
     rows = sum(len(f) for f in frames)
     if frames and not dry_run:
         _save(frames, today)
+        from . import lots as _lots
+
+        _lots.remember_many({f["stock"].iloc[0]: f["lot"].iloc[0] for f in frames if "lot" in f.columns}, SOURCE)
     summary = {"ok": ok, "failed": failed, "rows": rows, "months": [x.isoformat() for x in months],
                "at": now.isoformat()}
     if not dry_run:

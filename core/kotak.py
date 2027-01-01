@@ -43,6 +43,7 @@ SHARED = option_sync.SHARED
 SETTINGS_JSON = "kotak_settings"
 SOURCE = "Kotak Neo"
 TIMEOUT = 20
+QUICK_TIMEOUT = 6
 RETRIES = 3
 DEFAULT_COUNT = 60          # strikes each side of the money asked for; Kotak wants a multiple of 10
 FALLBACK_COUNT = 40         # Kotak's own default, used if a wider chain is refused
@@ -131,17 +132,19 @@ def _message(payload) -> str:
     return ""
 
 
-def _get(http, url: str, params: dict, token: str):
-    """GET with retries and backoff on network errors, 429 and 5xx. 401/403 raise at once."""
+def _get(http, url: str, params: dict, token: str, quick: bool = False):
+    """GET with retries and backoff on network errors, 429 and 5xx. 401/403 raise at once.
+    quick = one try with a short timeout (a call made while someone waits on the page)."""
     import requests
 
     http = http or requests
     headers = {"Authorization": token, "Content-Type": "application/x-www-form-urlencoded"}
     delay = 1.0
     last = None
-    for _attempt in range(RETRIES):
+    tries = 1 if quick else RETRIES
+    for _attempt in range(tries):
         try:
-            r = http.get(url, params=params, headers=headers, timeout=TIMEOUT)
+            r = http.get(url, params=params, headers=headers, timeout=QUICK_TIMEOUT if quick else TIMEOUT)
         except Exception as exc:  # noqa: BLE001 - network error: retry
             last = exc
             time.sleep(delay)
@@ -171,7 +174,7 @@ def _get(http, url: str, params: dict, token: str):
         if not isinstance(body, dict):
             raise KotakError("Kotak Neo sent something that isn't the expected data.")
         return body
-    raise KotakError(f"Couldn't reach Kotak Neo after {RETRIES} tries ({last}).")
+    raise KotakError(f"Couldn't reach Kotak Neo after {tries} tr{'y' if tries == 1 else 'ies'} ({last}).")
 
 
 # --------------------------------------------------------------- expiries --
@@ -193,9 +196,9 @@ def parse_expiries(payload: dict) -> list[dt.date]:
     return sorted(out)
 
 
-def fetch_expiries(symbol: str, *, token: str | None = None, http=None) -> list[dt.date]:
+def fetch_expiries(symbol: str, *, token: str | None = None, http=None, quick: bool = False) -> list[dt.date]:
     payload = _get(http, EXPIRIES_URL, {"exchange": EXCHANGE, "underlying": symbol, "instrument_type": "option"},
-                   token or _token())
+                   token or _token(), quick=quick)
     return parse_expiries(payload)
 
 
@@ -253,7 +256,8 @@ def parse_chain(payload: dict) -> tuple[pd.DataFrame, dict]:
     return t, info
 
 
-def fetch_chain(symbol: str, expiry: dt.date, *, token: str | None = None, http=None, count: int | None = None):
+def fetch_chain(symbol: str, expiry: dt.date, *, token: str | None = None, http=None, count: int | None = None,
+                quick: bool = False):
     """(table, info) for one underlying and expiry. Asks for a wide chain (far out-of-the-money strikes
     matter for selling) and falls back to Kotak's default width if the wider one is refused."""
     token = token or _token()
@@ -261,12 +265,12 @@ def fetch_chain(symbol: str, expiry: dt.date, *, token: str | None = None, http=
     params = {"exchange": EXCHANGE, "underlying": symbol, "expiry": expiry.isoformat(), "instrument_type": "option",
               "count": n}
     try:
-        return parse_chain(_get(http, CHAIN_URL, params, token))
+        return parse_chain(_get(http, CHAIN_URL, params, token, quick=quick))
     except KotakBadRequest:
-        if n == FALLBACK_COUNT:
+        if n <= FALLBACK_COUNT:
             raise
         params["count"] = FALLBACK_COUNT
-        out = parse_chain(_get(http, CHAIN_URL, params, token))
+        out = parse_chain(_get(http, CHAIN_URL, params, token, quick=quick))
         _remember_count(FALLBACK_COUNT)
         return out
 
@@ -342,6 +346,9 @@ def sync(stocks: list[str], months: list[dt.date], *, stock_list: pd.DataFrame |
     rows = sum(len(f) for f in frames)
     if frames and not dry_run:
         option_sync.save_chains(frames, today)
+        from . import lots as _lots
+
+        _lots.remember_many({f["stock"].iloc[0]: f["lot"].iloc[0] for f in frames if "lot" in f.columns}, SOURCE)
     summary = {"ok": ok, "failed": failed, "rows": rows, "months": [x.isoformat() for x in months],
                "at": now.isoformat()}
     if not dry_run:
