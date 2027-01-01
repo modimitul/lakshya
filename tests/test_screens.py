@@ -3038,3 +3038,128 @@ def test_v334_100pct_sells_the_last_strike_and_last_strikes_are_shown(monkeypatc
     opts = at.selectbox(key="sb_strategy_REDCO").options
     assert any(o.startswith("Naked Put Sell") for o in opts) and any(o.startswith("Iron Butterfly") for o in opts)
     assert any(o.startswith("Short Straddle") for o in opts)
+
+
+def _v335_fake_scan(stock, closes, row, **kw):
+    import core.option_scan as osc
+
+    return {"stock": stock, "state": "Pullback in an uptrend", "strategy": "Naked Put Sell", "side": "put",
+            "edge": osc.EDGE_STRONG, "why": "test", "spot": float(closes.iloc[-1]), "hv": 25.0, "strike": 120.0,
+            "premium": 1.2, "prob_otm": 91.0, "tau": kw["horizon"] / 252, "index": False, "dma200": 125.0,
+            "wait": False, "prob_used": kw["prob"], "bt_trades": 120, "bt_win_rate": 82.0, "bt_expiry_win_rate": 90.0,
+            "bt_avg_win": 0.6, "bt_avg_loss": -1.4, "bt_expectancy": 0.2, "bt_expectancy_pct_prem": 18.0}
+
+
+def test_v335_type_the_last_strikes_when_kotak_has_none(monkeypatch):
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    import streamlit as st
+
+    import core.option_scan as osc
+    from core import expiry as ex
+    from core import last_strikes as ls
+
+    st.cache_data.clear()
+    _v323_setup(monkeypatch)
+    monkeypatch.setattr(osc, "scan_stock", _v335_fake_scan)
+    nxt = ex.next_month_expiry(dt.datetime.now(ZoneInfo("Asia/Kolkata")).date())
+    at = app("screens/scans.py")
+    next(b for b in at.button if b.key == "dma_fetch_now").click()
+    at.run()
+    at.number_input(key="os_ath_drop").set_value(0)
+    at.run()
+    at.selectbox(key="scan_stock").set_value("REDCO")
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    cards = {m.label: m for m in at.metric}
+    assert cards["Last put strike"].value == "—"
+    assert any("not connected" in c.value for c in at.caption)              # no Kotak Neo: can't fetch
+    nums = {n.label: n for n in at.number_input}
+    nums["Last put strike"].set_value(100.0)
+    nums["Its premium (PE)"].set_value(0.1)
+    nums["Last call strike"].set_value(180.0)
+    next(b for b in at.button if b.label == "Save last strikes").click()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert ls.get("REDCO", nxt)["put"] == (100.0, 0.1) and ls.get("REDCO", nxt)["call"][0] == 180.0
+    cards = {m.label: m for m in at.metric}
+    assert cards["Last put strike"].value == "₹100" and "typed" in cards["Last put strike"].delta
+    assert cards["Last call strike"].value == "₹180"
+    # 100%: the builder and the scan sell the last strike typed
+    at.selectbox(key="os_prob").set_value(1.00)
+    at.run()
+    at.selectbox(key="sb_strategy_REDCO").set_value("Naked Put Sell")
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    leg = next(e for e in at.get("data_editor") if "Leg" in e.value.columns).value.iloc[0]
+    assert leg["Strike"] == 100.0 and leg["Premium"] == 0.1 and leg["Price from"] == "typed by you"
+    ed = next(e for e in at.get("data_editor") if "Premium" in e.value.columns and "Strikes" in e.value.columns)
+    v = _scan_row(ed, "REDCO")
+    assert v["Last put strike"] == "100 PE ₹0.10 (typed)" and v["Last call strike"] == "180 CE (typed)"
+    assert v["Strike"] == 100.0 and v["Premium"] == 0.1 and v["Numbers from"] == "Last strike and premium you typed"
+    # a last put above the price is refused
+    nums = {n.label: n for n in at.number_input}
+    nums["Last put strike"].set_value(500.0)
+    next(b for b in at.button if b.label == "Save last strikes").click()
+    at.run()
+    assert any("below the price" in e.value for e in at.error)
+
+
+def test_v335_kotak_is_asked_for_the_chain_when_a_stock_is_opened(monkeypatch):
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    import numpy as np
+    import pandas as pd
+    import streamlit as st
+
+    import core.option_scan as osc
+    from core import expiry as ex
+    from core import kotak
+
+    st.cache_data.clear()
+    store = _v323_setup(monkeypatch)
+    monkeypatch.setattr(osc, "scan_stock", _v335_fake_scan)
+    nxt = ex.next_month_expiry(dt.datetime.now(ZoneInfo("Asia/Kolkata")).date())
+    kotak.save_token("k" * 36)
+    asked = []
+    answer = {"ok": False}
+
+    def fake_sync(stocks, months, **kw):
+        asked.append((tuple(stocks), tuple(months), kw.get("quick"), kw.get("record")))
+        if not answer["ok"]:
+            return {"ok": [], "failed": {f"{stocks[0]} {months[0]:%b}": "No strike traded today"}, "rows": 0}
+        strikes = np.arange(95.0, 181.0, 5.0)
+        store.save_frame("_shared", "option_chain", pd.DataFrame({
+            "stock": stocks[0], "expiry": pd.Timestamp(months[0]), "strike": strikes,
+            "p_ltp": [np.nan, 0.10, 0.20, 0.35, 0.60, 1.05, 1.80, 3.00, 4.80, 7.20] + [np.nan] * 8,
+            "c_ltp": [np.nan] * 12 + [6.0, 3.5, 1.9, 0.9, 0.4, np.nan], "spot": np.nan,
+            "as_of": pd.Timestamp.now(), "source": "Kotak Neo", "uploaded_at": pd.Timestamp.now(), "lot": 500.0}))
+        return {"ok": [f"{stocks[0]} {months[0]:%b}"], "failed": {}, "rows": 18}
+
+    monkeypatch.setattr(kotak, "sync", fake_sync)
+    from core import lots
+
+    monkeypatch.setattr(lots, "from_kotak", lambda *a, **k: float("nan"))   # no network in tests
+    at = app("screens/scans.py")
+    next(b for b in at.button if b.key == "dma_fetch_now").click()
+    at.run()
+    asked.clear()                                   # Fetch now also runs the evening-style sync: not what we test
+    at.number_input(key="os_ath_drop").set_value(0)
+    at.run()
+    at.selectbox(key="scan_stock").set_value("REDCO")
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert asked == [(("REDCO",), (nxt,), True, False)]               # asked once, quickly, not as "last sync"
+    assert any("had no prices for REDCO" in c.value and "No strike traded today" in c.value for c in at.caption)
+    at.run()
+    assert len(asked) == 1                                            # not asked again on every click
+    answer["ok"] = True
+    next(b for b in at.button if b.key == f"chain_retry_REDCO|{nxt.isoformat()}").click()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert len(asked) == 2
+    cards = {m.label: m for m in at.metric}
+    assert cards["Last put strike"].value == "₹100" and cards["Last call strike"].value == "₹175"
+    assert at.number_input(key="sb_lot_REDCO").value == 500              # the lot came with the chain

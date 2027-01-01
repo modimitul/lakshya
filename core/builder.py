@@ -108,8 +108,10 @@ def _nearest(strikes: list[float], level: float, below: bool | None = None) -> f
 
 # -------------------------------------------------------------------- legs --
 def default_legs(strategy: str, *, closes: pd.Series, spot: float, tau: float, prob: float, ivp: float,
-                 index: bool, sr: dict, usual: dict, chain=None) -> list[dict]:
-    """Legs for `strategy`: [{action, kind, role, strike, premium, src}] placed by the scan's rules."""
+                 index: bool, sr: dict, usual: dict, chain=None, manual_last: dict | None = None) -> list[dict]:
+    """Legs for `strategy`: [{action, kind, role, strike, premium, src}] placed by the scan's rules.
+    manual_last = last strikes typed by hand ({'put': (strike, premium|nan), 'call': ...}): used at 100% when
+    no NSE prices are loaded."""
     horizon = max(3, int(round(tau * TRADING_DAYS)))
     legs_def = LEGS[strategy]
     out: list[dict] = []
@@ -123,7 +125,12 @@ def default_legs(strategy: str, *, closes: pd.Series, spot: float, tau: float, p
     step = strike_step(spot, index)
     short: dict[str, tuple[float, float]] = {}
 
+    typed_last = {}
+
     def short_strike(kind: str) -> float:
+        if prob >= 0.99995 and not priced_strikes(chain, kind) and (manual_last or {}).get(kind):
+            typed_last[kind] = manual_last[kind]
+            return float(manual_last[kind][0])          # 100% with no NSE prices: the last strike you typed
         s_ = current_setup(closes, kind, prob, horizon, index, ivp) or {}
         k0 = float(s_.get("strike", float("nan")))
         ks = priced_strikes(chain, kind)
@@ -169,6 +176,9 @@ def default_legs(strategy: str, *, closes: pd.Series, spot: float, tau: float, p
             if atm == atm and ((kind == "put" and k >= atm) or (kind == "call" and k <= atm)):
                 k = atm - step if kind == "put" else atm + step
         p, src = leg_premium(kind, k, chain=chain, spot=spot, tau=tau, sigma=sig_model)
+        if role == "short" and kind in typed_last:
+            tp = typed_last[kind][1]
+            p, src = (float(tp), "typed by you") if tp == tp else (p, "your last strike · model")
         if action == "Sell":
             short[kind] = (k, p)                       # the sold leg an insurance leg is bought against
         out.append({"action": action, "kind": kind, "role": role, "strike": float(k), "premium": p, "src": src})

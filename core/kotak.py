@@ -277,9 +277,12 @@ def fetch_chain(symbol: str, expiry: dt.date, *, token: str | None = None, http=
 
 # ------------------------------------------------------------------- sync --
 def sync(stocks: list[str], months: list[dt.date], *, stock_list: pd.DataFrame | None = None, http=None,
-         pause: float = 0.15, dry_run: bool = False, today: dt.date | None = None, progress=None) -> dict:
+         pause: float = 0.15, dry_run: bool = False, today: dt.date | None = None, progress=None,
+         quick: bool = False, record: bool = True) -> dict:
     """Fetch every stock's option chain for each month and save it (replacing earlier rows for the same
-    stock and month, whatever their source). Returns {ok, failed, rows, months, at}."""
+    stock and month, whatever their source). Returns {ok, failed, rows, months, at}.
+    quick = one try per call with a short timeout (someone waiting on the page); record = keep this run as
+    the "last sync" shown on the Scans page (off for a single stock fetched on demand)."""
     token = _token()
     now = pd.Timestamp.now()
     today = today or now.date()
@@ -292,7 +295,7 @@ def sync(stocks: list[str], months: list[dt.date], *, stock_list: pd.DataFrame |
         if progress:
             progress(step, n_jobs, stock)
         try:
-            exps = fetch_expiries(sym, token=token, http=http)
+            exps = fetch_expiries(sym, token=token, http=http, quick=quick)
         except KotakError as exc:
             if str(exc) == REFUSED:
                 raise
@@ -319,7 +322,7 @@ def sync(stocks: list[str], months: list[dt.date], *, stock_list: pd.DataFrame |
                 failed[label] = f"No {month:%b-%Y} contract listed"
                 continue
             try:
-                table, info = fetch_chain(sym, le, token=token, http=http)
+                table, info = fetch_chain(sym, le, token=token, http=http, quick=quick)
             except KotakError as exc:
                 if str(exc) == REFUSED:
                     raise
@@ -351,7 +354,7 @@ def sync(stocks: list[str], months: list[dt.date], *, stock_list: pd.DataFrame |
         _lots.remember_many({f["stock"].iloc[0]: f["lot"].iloc[0] for f in frames if "lot" in f.columns}, SOURCE)
     summary = {"ok": ok, "failed": failed, "rows": rows, "months": [x.isoformat() for x in months],
                "at": now.isoformat()}
-    if not dry_run:
+    if not dry_run and record:
         record_sync(summary)
     return summary
 

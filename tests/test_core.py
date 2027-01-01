@@ -2496,3 +2496,46 @@ def test_v334_builder_short_straddle_and_iron_butterfly():
     assert fly[0]["strike"] == fly[2]["strike"] and fly[1]["strike"] < fly[0]["strike"] < fly[3]["strike"]
     ev = b.evaluate(fly, spot=spot, tau=tau)
     assert 0 < ev["max_loss"] < float("inf") and ev["net"] > 0
+
+
+# ------------------------------------------------- v3.35 last strikes: fetch on demand / typed --
+def test_v335_typed_last_strikes_and_on_demand_sync(tmp_path, monkeypatch):
+    import datetime as dt
+
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core import builder as b
+    from core import kotak
+    from core import last_strikes as ls
+
+    jan = dt.date(2099, 1, 27)
+    assert ls.get("BAJAJ-AUTO", jan) == {"at": None, "put": None, "call": None}
+    ls.save("bajaj-auto", jan, put=9000, put_premium=0.35, call=12500)
+    got = ls.get("BAJAJ-AUTO", jan)
+    assert got["put"] == (9000.0, 0.35) and got["call"][0] == 12500.0 and got["call"][1] != got["call"][1]
+    ls.save("OLDCO", dt.date(2020, 1, 30), put=10)                      # an expired month is dropped
+    assert ls.get("OLDCO", dt.date(2020, 1, 30))["put"] is None and ls.get("BAJAJ-AUTO", jan)["put"]
+    ls.clear("BAJAJ-AUTO", jan)
+    assert ls.get("BAJAJ-AUTO", jan)["put"] is None
+    # a single stock fetched on demand: saved, but the evening sync's summary is left alone
+    monkeypatch.setattr(kotak.time, "sleep", lambda s: None)
+    kotak.save_token("k" * 36)
+    Http, calls = _kotak_fakes()
+    kotak.record_sync({"at": "2026-12-31T16:45:00", "ok": ["X Jan"], "failed": {}, "rows": 9})
+    res = kotak.sync(["RELIANCE"], [dt.date(2027, 1, 25)], http=Http(), today=dt.date(2026, 12, 31), pause=0,
+                     quick=True, record=False)
+    assert res["ok"] == ["RELIANCE Jan"] and kotak.settings()["last_sync"]["ok"] == ["X Jan"]
+    # 100% with no NSE prices: the builder sells the last strike you typed, at your premium
+    o = __import__("tests.test_core", fromlist=["_range_ohlc"])._range_ohlc().iloc[:-30]
+    from core import levels as lv
+
+    closes = o.set_index("date")["close"]
+    spot = float(closes.iloc[-1])
+    legs = b.default_legs("Bull Put Spread", closes=closes, spot=spot, tau=20 / 252, prob=1.0, ivp=0.1, index=False,
+                          sr=lv.support_resistance(o, spot), usual=lv.horizon_moves(o, 20),
+                          manual_last={"put": (80.0, 0.15), "call": None})
+    assert legs[0]["strike"] == 80.0 and legs[0]["premium"] == 0.15 and legs[0]["src"] == "typed by you"
+    assert legs[1]["strike"] < 80.0
+    at90 = b.default_legs("Bull Put Spread", closes=closes, spot=spot, tau=20 / 252, prob=0.9, ivp=0.1, index=False,
+                          sr=lv.support_resistance(o, spot), usual=lv.horizon_moves(o, 20),
+                          manual_last={"put": (80.0, 0.15), "call": None})
+    assert at90[0]["strike"] != 80.0                                   # only 100% uses the typed last strike

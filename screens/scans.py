@@ -528,6 +528,30 @@ def _apply_builder_edits() -> None:
     state.bump("sb_ver")
 
 
+def _fetch_chain_now(prov, stock: str, expiry, today) -> str:
+    """Ask the connected broker for one stock's option chain for one month now (the evening sync had none).
+    Saves it like the sync does. Returns '' when prices came back, else why not."""
+    name = getattr(prov, "SOURCE", "Upstox")
+    err = getattr(prov, "KotakError", None) or getattr(prov, "UpstoxError", Exception)
+    kw = {"quick": True} if name == "Kotak Neo" else {}
+    try:
+        with st.spinner(f"Asking {name} for {stock}'s {expiry:%b-%Y} option chain…"):
+            res = prov.sync([stock], [expiry], stock_list=store.load_frame("_shared", "stocks"), pause=0, record=False,
+                            today=today, **kw)
+    except err as exc:
+        return _plain(str(exc), name)
+    if res.get("ok"):
+        return ""
+    return "; ".join(_plain(str(v), name) for v in (res.get("failed") or {}).values())[:200] or "no strikes came back"
+
+
+def _plain(msg: str, name: str) -> str:
+    """A broker error in plain words (network details left out)."""
+    if msg.startswith("Couldn't reach"):
+        return f"couldn't reach {name} (network, or {name} not answering)"
+    return msg[:160]
+
+
 def _lot_typed(stock: str, key: str) -> None:
     """The lot quantity was changed in the builder: keep it (for every owner) until reset."""
     from core import lots as _lots
@@ -560,6 +584,8 @@ def _strategy_builder(stock: str, expiry, *, history: pd.DataFrame, market: pd.D
     from core import expiry as _exp
     from core import levels as _lv
     from core import chain_reader as cr
+    from core import dma_job as _job
+    from core import last_strikes as _last
     from core import lots as _lots
     from core.chain_reader import CHAIN_COLUMNS
 
@@ -570,6 +596,13 @@ def _strategy_builder(stock: str, expiry, *, history: pd.DataFrame, market: pd.D
         st.info("Not enough price history for this stock yet — press **Fetch now**.")
         return
     ch = chains[(chains["stock"] == stock) & (chains["expiry"] == expiry)] if chains is not None else pd.DataFrame()
+    prov = _job.option_provider()
+    ckey = f"{stock}|{expiry.isoformat()}"
+    chain_tried = st.session_state.setdefault("chain_tried", {})
+    if ch.empty and prov is not None and ckey not in chain_tried:
+        chain_tried[ckey] = _fetch_chain_now(prov, stock, expiry, today)  # once per stock and month
+        fresh = _load_chains()
+        ch = fresh[(fresh["stock"] == stock) & (fresh["expiry"] == expiry)]
     ctab = ch[CHAIN_COLUMNS] if not ch.empty else None
     spot = float(closes.iloc[-1])
     if ctab is not None and ch["spot"].notna().any():
@@ -616,13 +649,67 @@ def _strategy_builder(stock: str, expiry, *, history: pd.DataFrame, market: pd.D
          "month's close — from today's price.")
     lp = cr.last_strike(ctab, "put", spot) if ctab is not None else None
     lc = cr.last_strike(ctab, "call", spot) if ctab is not None else None
+    man = _last.get(stock, expiry)
     d = st.columns(6)
-    card(d[0], "Last put strike", f"₹{lp[0]:,.0f}" if lp else "—",
-         (f"PE ₹{lp[1]:,.2f} · {(lp[0] / spot - 1) * 100:+.1f}%" if lp else "needs NSE prices"),
-         "The lowest put strike with a price today for this month (the furthest out) — what 100% sells.")
-    card(d[1], "Last call strike", f"₹{lc[0]:,.0f}" if lc else "—",
-         (f"CE ₹{lc[1]:,.2f} · {(lc[0] / spot - 1) * 100:+.1f}%" if lc else "needs NSE prices"),
-         "The highest call strike with a price today for this month.")
+
+    def last_card(col, label, got, typed, opt, help_):
+        if got:
+            card(col, label, f"₹{got[0]:,.0f}", f"{opt} ₹{got[1]:,.2f} · {(got[0] / spot - 1) * 100:+.1f}%", help_)
+        elif typed:
+            card(col, label, f"₹{typed[0]:,.0f}", f"{opt}" + (f" ₹{typed[1]:,.2f}" if typed[1] == typed[1] else "")
+                 + f" · {(typed[0] / spot - 1) * 100:+.1f}% · typed", help_)
+        else:
+            card(col, label, "—", "not found — type it below", help_)
+
+    last_card(d[0], "Last put strike", lp, man.get("put"), "PE",
+              "The lowest put strike that traded today for this month (the furthest out) — what 100% sells. From "
+              "Kotak Neo's option chain; typed by you when Kotak has none.")
+    last_card(d[1], "Last call strike", lc, man.get("call"), "CE",
+              "The highest call strike that traded today for this month.")
+    why = chain_tried.get(ckey)
+    if ctab is None:
+        m1, m2 = st.columns([4, 1.3])
+        if prov is None:
+            m1.caption("Kotak Neo is not connected (🔄 Daily sync box above) — so the last strikes can't be fetched. "
+                       "Type them below from your broker.")
+        else:
+            pname = getattr(prov, "SOURCE", "Upstox")
+            m1.caption(f"{pname} had no prices for {stock} {expiry:%b-%Y}" + (f" — {why}" if why else "")
+                       + ". Type the last strikes below, or try again.")
+            if m2.button(f"🔄 Fetch from {pname} again", key=f"chain_retry_{ckey}", width="stretch"):
+                chain_tried.pop(ckey, None)
+                st.rerun()
+    if not (lp and lc):
+        with st.expander("✏️ Type the last strikes from your broker" + (" (saved)" if man.get("put") or man.get("call")
+                                                                          else ""),
+                         expanded=not (man.get("put") or man.get("call"))):
+            st.caption("For when Kotak Neo has no prices for this stock and month: the furthest put and call strikes "
+                       "that traded, as your broker's option chain shows them. Used for the cards, the Last strike "
+                       "columns and the 100% choice. Premiums are optional (blank = model estimate).")
+            with st.form(f"last_form_{ckey}", border=False):
+                f1, f2, f3, f4 = st.columns(4)
+                mp, mc = man.get("put") or (None, None), man.get("call") or (None, None)
+                k_put = f1.number_input("Last put strike", min_value=0.0, step=1.0, format="%.2f",
+                                        value=mp[0], placeholder="e.g. 9,000")
+                p_put = f2.number_input("Its premium (PE)", min_value=0.0, step=0.05, format="%.2f",
+                                        value=mp[1] if mp[1] == mp[1] else None, placeholder="optional")
+                k_call = f3.number_input("Last call strike", min_value=0.0, step=1.0, format="%.2f",
+                                         value=mc[0], placeholder="e.g. 12,500")
+                p_call = f4.number_input("Its premium (CE)", min_value=0.0, step=0.05, format="%.2f",
+                                         value=mc[1] if mc[1] == mc[1] else None, placeholder="optional")
+                s1, s2, _s3 = st.columns([1, 1, 4])
+                if s1.form_submit_button("Save last strikes", type="primary"):
+                    bad = [n for n, k_ in (("put", k_put), ("call", k_call)) if k_ and
+                           ((n == "put" and k_ >= spot) or (n == "call" and k_ <= spot))]
+                    if bad:
+                        st.error("The last put must be below the price and the last call above it.")
+                    else:
+                        _last.save(stock, expiry, put=k_put, put_premium=p_put, call=k_call, call_premium=p_call)
+                        st.session_state["investbook_flash"] = f"Last strikes saved for {stock} {expiry:%b-%Y}."
+                        st.rerun()
+                if (man.get("put") or man.get("call")) and s2.form_submit_button("Clear"):
+                    _last.clear(stock, expiry)
+                    st.rerun()
     more = []
     if sr.get("supports"):
         more.append("supports " + ", ".join(f"₹{g['level']:,.0f} ({g['touches']}×)" for g in sr["supports"][:4]))
@@ -643,7 +730,7 @@ def _strategy_builder(stock: str, expiry, *, history: pd.DataFrame, market: pd.D
                          format_func=lambda x: x + ("  ·  suggested by the scan" if x == sugg and not scan_row.empty
                                                     else "  ·  suits the trend" if x == sugg else ""))
     lkey = f"sb_lot_{stock}"
-    if lkey not in st.session_state:
+    if st.session_state.get(lkey) is None:               # empty so far: fill it as soon as a lot size is known
         st.session_state[lkey] = int(lot0) if lot0 == lot0 else None
     g2.number_input("Lot quantity", min_value=1, step=1, key=lkey, on_change=_lot_typed, args=(stock, lkey),
                     placeholder="shares per lot",
@@ -661,7 +748,7 @@ def _strategy_builder(stock: str, expiry, *, history: pd.DataFrame, market: pd.D
 
     _apply_builder_edits()
     legs = _b.default_legs(strat, closes=closes, spot=spot, tau=tau, prob=prob, ivp=ivp, index=index, sr=sr,
-                           usual=usual, chain=ctab)
+                           usual=usual, chain=ctab, manual_last=man)
     hv = next((lg for lg in legs if lg["src"] == "model"), None)
     sig_model = None
     if hv is not None:
@@ -934,6 +1021,8 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
         _strategy_builder(pick, expiry, history=history, market=_dma.normalise_market(market), chains=chains_all,
                           res=res, prob=float(prob), ivp=float(ivp), decay=float(decay), stop=float(stop),
                           index=pick in indices, today=today)
+        chains_all = _load_chains()                      # the builder may have just fetched this stock's chain
+        chains_all = chains_all[chains_all["expiry"].isin(months)]
 
     def _only(f: pd.DataFrame) -> pd.DataFrame:
         if f is None or f.empty or "stock" not in f.columns:
@@ -956,6 +1045,7 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
         trade["_rank"] = trade["stock"].map({k: i for i, k in enumerate(rank.index)})
         trade = trade.sort_values(["_rank", "expiry"]).reset_index(drop=True)
         rows, meta_rows, kept, hidden, below_floor, too_small = [], [], [], 0, 0, 0
+        from core import last_strikes as _last
         from core import lots as _lots_mod
 
         saved_lots = _lots_mod.all_lots()
@@ -995,6 +1085,9 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                     k_pl, _note = _lv.place_strike(float(pk[0]), side, spot, sr_r,
                                                    float(u_px) if pd.notna(u_px) else float("nan"), strikes=priced)
                     auto_strike, strike_src = (float(k_pl) if k_pl == k_pl else float(pk[0])), "chain"
+            man_last = _last.get(r["stock"], expiry)
+            if strike_src == "model" and float(r.get("prob_used", prob)) >= 0.99995 and man_last.get(side):
+                auto_strike, strike_src = man_last[side][0], "typed last"      # 100%: the last strike you typed
             if q is not None and pd.notna(q["strike"]):
                 strike, strike_src = float(q["strike"]), "you"
             else:
@@ -1009,6 +1102,8 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                 prem, prem_src = float(q["premium"]), "you"
             elif cp == cp and cp > 0:
                 prem, prem_src = float(cp), "chain"
+            elif strike_src == "typed last" and man_last[side][1] == man_last[side][1]:
+                prem, prem_src = float(man_last[side][1]), "typed last"
             else:
                 prem, prem_src = round(float(bs_price(spot, strike, tau, hv * (1 + ivp), side)), 2), "model"
             h_k = h_p = None
@@ -1031,6 +1126,10 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                 via = next((f" via {b_}" for b_ in ("Kotak Neo", "Upstox") if b_ in srcs), "")
                 src_txt = (f"NSE prices{via}" + (f" · {as_of:%d-%b %H:%M}" if pd.notna(as_of) else "")
                            + (" · your strike" if strike_src == "you" else ""))
+            elif prem_src == "typed last":
+                src_txt = "Last strike and premium you typed"
+            elif strike_src == "typed last":
+                src_txt = "Last strike you typed, model premium"
             elif strike_src == "you":
                 src_txt = "Your strike, model premium" + (f" · {when:%d-%b}" if pd.notna(when) else "")
             elif ctab is not None:
@@ -1053,9 +1152,15 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
             strikes_txt = _legs.text_for(_legs.kind_of(r["strategy"]), strike, prem, mx["hedge_strike"],
                                          mx["hedge_premium"], side)
 
-            def last_txt(kind, _ct=ctab, _sp=spot):
+            def last_txt(kind, _ct=ctab, _sp=spot, _man=man_last):
                 ls = cr.last_strike(_ct, kind, _sp) if _ct is not None else None
-                return f"{ls[0]:,.0f} {'PE' if kind == 'put' else 'CE'} ₹{ls[1]:,.2f}" if ls else "—"
+                opt_ = "PE" if kind == "put" else "CE"
+                if ls:
+                    return f"{ls[0]:,.0f} {opt_} ₹{ls[1]:,.2f}"
+                m_ = _man.get(kind)
+                if m_:
+                    return f"{m_[0]:,.0f} {opt_}" + (f" ₹{m_[1]:,.2f}" if m_[1] == m_[1] else "") + " (typed)"
+                return "—"
             m_rise = pd.to_numeric(r.get("month_rise"), errors="coerce")
             m_fall = pd.to_numeric(r.get("month_fall"), errors="coerce")
             u_px = spot * (1 - u_frac) if side == "put" else spot * (1 + u_frac)

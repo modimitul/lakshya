@@ -239,7 +239,7 @@ def fetch_chain(underlying_key: str, expiry: dt.date, *, token: str | None = Non
 
 # ------------------------------------------------------------------- sync --
 def sync(stocks: list[str], months: list[dt.date], *, stock_list: pd.DataFrame | None = None, http=None,
-         pause: float = 0.35, dry_run: bool = False, today: dt.date | None = None, progress=None) -> dict:
+         pause: float = 0.35, dry_run: bool = False, today: dt.date | None = None, progress=None, record: bool = True) -> dict:
     """Fetch every stock's option chain for each month and save it (replacing earlier rows for the same
     stock and month, whatever their source). Returns {ok, failed, rows, months, at}."""
     token = _token()
@@ -292,7 +292,7 @@ def sync(stocks: list[str], months: list[dt.date], *, stock_list: pd.DataFrame |
         _lots.remember_many({f["stock"].iloc[0]: f["lot"].iloc[0] for f in frames if "lot" in f.columns}, SOURCE)
     summary = {"ok": ok, "failed": failed, "rows": rows, "months": [x.isoformat() for x in months],
                "at": now.isoformat()}
-    if not dry_run:
+    if not dry_run and record:
         record_sync(summary)
     return summary
 

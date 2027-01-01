@@ -178,6 +178,19 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.35
+
+- **Last strikes fetched on demand** — when you open a stock in Scans whose option chain for the chosen month
+  is not loaded, Lakshya asks Kotak Neo (or Upstox) for that one stock's chain right away (one quick call,
+  once per stock and month per visit) and saves it like the evening sync does, so the **Last put / call
+  strike** (furthest strikes that traded today), premiums, lot size and everything after them come from the
+  market. If it gets nothing, the reason is shown with a **🔄 Fetch from Kotak Neo again** button.
+- **Type them yourself** when Kotak Neo has none (or is not connected): *✏️ Type the last strikes from your
+  broker* — last put strike and last call strike, premiums optional. Saved for everyone, per stock and month
+  (dropped when the month expires); NSE prices, when loaded, always win. They feed the cards, the *Last put /
+  call strike* columns ("(typed)") and the **100%** choice in the scan and the builder.
+- The lot quantity box fills itself as soon as a lot size becomes known (e.g. with the chain just fetched).
+
 ## What's new in v3.34
 
 - **Last put and call strike** — the scan table has **Last put strike** and **Last call strike** columns (the
