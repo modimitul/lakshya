@@ -2260,3 +2260,80 @@ def test_v331_no_trend_stock_at_support_gets_a_put_spread_below_it():
     if res["strategy"] != "Skip":
         assert res["strategy"] == "Bull put spread at support" and "above support" in res["why"]
     assert res["month_rise"] > 0 and res["month_fall"] > 0 and len(res["month_falls"]) >= 6
+
+
+# ---------------------------------------------------------------- v3.32 strategy builder --
+def test_v332_builder_payoffs_with_known_answers():
+    from core import builder as b
+
+    def leg(action, kind, k, p):
+        return {"action": action, "kind": kind, "role": "", "strike": float(k), "premium": float(p), "src": "x"}
+
+    S, tau = 1000.0, 20 / 252
+    # bear put spread: buy 1000 PE ₹30, sell 950 PE ₹12 -> debit 18, max profit 32, max loss 18, breakeven 982
+    ev = b.evaluate([leg("Buy", "put", 1000, 30), leg("Sell", "put", 950, 12)], spot=S, tau=tau, decay=0.5)
+    assert ev["net"] == -18 and not ev["credit"]
+    assert ev["max_profit"] == 32 and ev["max_loss"] == 18 and ev["breakevens"] == [982.0]
+    assert ev["profit_target"] == 16 and ev["exit_profit_at"] == 34 and ev["stop_loss"] == 9
+    assert 0 < ev["pop"] < 60
+    # iron condor: 900/880 puts and 1100/1120 calls -> credit 6, max loss 14, two breakevens
+    ic = [leg("Sell", "put", 900, 5), leg("Buy", "put", 880, 2), leg("Sell", "call", 1100, 4), leg("Buy", "call", 1120, 1)]
+    ev = b.evaluate(ic, spot=S, tau=tau, stop=2.0)
+    assert ev["net"] == 6 and ev["credit"] and ev["max_profit"] == 6 and ev["max_loss"] == 14
+    assert ev["breakevens"] == [894.0, 1106.0] and ev["stop_loss"] == 6 and ev["exit_stop_at"] == 12
+    assert ev["pop"] > 50
+    # naked call: no cap on the loss; short strangle too
+    assert b.evaluate([leg("Sell", "call", 1100, 4)], spot=S, tau=tau)["max_loss"] == float("inf")
+    assert b.evaluate([leg("Sell", "put", 900, 5), leg("Sell", "call", 1100, 4)], spot=S, tau=tau)["max_loss"] == float("inf")
+    # covered call: shares at 1000 + sell 1100 CE ₹4 -> max profit 104, max loss 996, breakeven 996
+    cc = [{"action": "Own", "kind": "stock", "role": "shares", "strike": float("nan"), "premium": float("nan"),
+           "entry": 1000.0, "src": ""}, leg("Sell", "call", 1100, 4)]
+    ev = b.evaluate(cc, spot=S, tau=tau)
+    assert ev["max_profit"] == 104 and ev["max_loss"] == 996 and ev["breakevens"] == [996.0]
+    # missing premium: nothing is worked out
+    assert b.evaluate([leg("Sell", "put", 900, float("nan"))], spot=S, tau=tau)["net"] != 0
+
+
+def test_v332_builder_places_legs_at_support_resistance_and_uses_nse_prices():
+    import sys
+
+    from core import builder as b
+    from core import levels as lv
+
+    sys.path.insert(0, "tests")
+    from test_core import _range_ohlc
+
+    o = _range_ohlc().iloc[:-30]                          # near the bottom of a 100–120 range
+    closes = o.set_index("date")["close"]
+    spot = float(closes.iloc[-1])
+    sr = lv.support_resistance(o, spot)
+    us = lv.horizon_moves(o, 20)
+    tau = 20 / 252
+    bps = b.default_legs("Bull put spread", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False, sr=sr,
+                         usual=us)
+    assert [(x["action"], x["kind"]) for x in bps] == [("Sell", "put"), ("Buy", "put")]
+    assert bps[0]["strike"] < sr["support"] and bps[1]["strike"] < bps[0]["strike"] and bps[0]["src"] == "model"
+    bcs = b.default_legs("Bear call spread", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False, sr=sr,
+                         usual=us)
+    # a resistance far above (here ~19%) is not chased; one sitting just past the strike (<= 3%) would be
+    assert bcs[0]["strike"] > spot and bcs[1]["strike"] > bcs[0]["strike"]
+    assert bcs[0]["strike"] >= sr["resistance"] or sr["resistance"] > bcs[0]["strike"] * 1.03
+    bear = b.default_legs("Bear put spread", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False, sr=sr,
+                          usual=us)
+    assert bear[0]["action"] == "Buy" and abs(bear[0]["strike"] - spot) <= 1.0       # at the money
+    assert bear[1]["strike"] < bear[0]["strike"]                                    # sold toward the support
+    assert len(b.default_legs("Iron condor", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False,
+                              sr=sr, usual=us)) == 4
+    # with an NSE chain, listed strikes and their prices are used
+    import numpy as np
+
+    ks = np.arange(80.0, 131.0, 2.5)
+    chain = pd.DataFrame({"strike": ks, "c_ltp": np.maximum(0.05, (spot - ks) * 0 + np.exp(-(ks - spot) / 6)),
+                          "p_ltp": np.maximum(0.05, np.exp(-(spot - ks) / 6))})
+    for c in ("c_iv", "c_bid", "c_ask", "p_iv", "p_bid", "p_ask"):
+        chain[c] = float("nan")
+    np_ = b.default_legs("Naked put", closes=closes, spot=spot, tau=tau, prob=0.9, ivp=0.1, index=False, sr=sr,
+                         usual=us, chain=chain)
+    assert np_[0]["src"] == "NSE prices" and np_[0]["strike"] in set(ks)
+    assert b.suggested("Bear call spread", 100, 110) == "Bear call spread"
+    assert b.suggested(None, 100, 90) == "Bull put spread" and b.suggested(None, 100, 110) == "Bear call spread"

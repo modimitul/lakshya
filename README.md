@@ -178,6 +178,30 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.32
+
+- **Month to deploy** — one dropdown at the top of the option-selling scan picks the expiry month (next month
+  by default). The Month column is gone: every table and strike on the Scans page follows the month chosen
+  (the valuation and 200 DMA tables show one **Strikes** column for it). The evening sync still fetches next
+  month and the month after, plus the month chosen.
+- **Find a stock** — an optional search box (type part of a name) and a **Stock** dropdown. *All stocks* shows
+  the scan table; a single stock narrows the table and opens the strategy builder.
+- **Strategy builder** (when a stock is chosen):
+  - **Levels**: spot, 200 DMA, nearest **support** and **resistance** (with how many swings formed each), the
+    **usual monthly high / low** (average monthly max rise / fall applied to today's price) and the usual
+    range by expiry, plus further levels.
+  - **Strategy** dropdown: naked put, naked call, bull put spread, bear call spread, bear put spread, bull call
+    spread, iron condor, short strangle, covered call — the scan's suggestion (or the trend's side) first.
+  - A **row per leg** (Buy/Sell, CE/PE) with **editable Strike and Premium**, and a **Net (strategy)** row for
+    spreads: Stock, Spot, 200 DMA Price, Leg, Strike, Premium, **Profit** (target), **Stop Loss**, **Breakeven**,
+    **Max Profit**, **Max Loss**, **Probability of Profit**, Price from. Column order is adjustable (⚙ Columns)
+    and saved per login.
+  - Legs follow the scan's rules: sold puts below support and sold calls above resistance, beyond the usual
+    move by expiry; insurance at the best reward : risk strike; debit spreads buy at the money and sell at
+    the support / resistance the price is expected to reach. NSE prices when synced or uploaded, else model.
+  - A typed strike gets its own price; a typed premium is used as is; **Reset strikes** forgets them.
+  - Probability of profit below 75% is flagged ⚠️ (debit spreads usually are: they need the move to happen).
+
 ## What's new in v3.31
 
 - **Puts are sold below support, calls above resistance.** Support and resistance come from the stock's own

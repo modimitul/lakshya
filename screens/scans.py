@@ -481,6 +481,249 @@ def _chain_section(names: list, exps: list, expiry, today, stock_list, market: p
                 st.rerun()
 
 
+SB_COLUMNS = ["Stock", "Spot", "200 DMA Price", "Leg", "Strike", "Premium", "Profit", "Stop Loss", "Breakeven",
+              "Max Profit", "Max Loss", "Probability of Profit", "Price from"]
+
+
+def _apply_builder_edits() -> None:
+    """Keep the strikes / premiums typed in the builder's last table (per stock, month and strategy), then give
+    the table a fresh key so every number is worked out again from them."""
+    key = f"sb_legs_{state.version('sb_ver')}"
+    ed = st.session_state.get(key)
+    meta = st.session_state.get("sb_meta") or {}
+    if not isinstance(ed, dict) or not ed.get("edited_rows") or not meta:
+        return
+    edits = st.session_state.setdefault("sb_edits", {})
+    ctx = meta["ctx"]
+    mine = dict(edits.get(ctx, {}))
+    for pos, change in ed["edited_rows"].items():
+        pos = int(pos)
+        if pos >= len(meta["rows"]) or not isinstance(change, dict):
+            continue
+        leg = meta["rows"][pos]
+        if leg is None:                                 # the Net row / your shares: nothing to type there
+            continue
+        cur = dict(mine.get(leg, {}))
+        if "Strike" in change:
+            k = pd.to_numeric(change["Strike"], errors="coerce")
+            if pd.isna(k) or k <= 0:
+                cur.pop("strike", None)
+            else:
+                cur["strike"] = float(k)
+            if "Premium" not in change:
+                cur.pop("premium", None)                # new strike: its own price again
+        if "Premium" in change:
+            p_ = pd.to_numeric(change["Premium"], errors="coerce")
+            if pd.isna(p_) or p_ <= 0:
+                cur.pop("premium", None)
+            else:
+                cur["premium"] = float(p_)
+        if cur:
+            mine[leg] = cur
+        else:
+            mine.pop(leg, None)
+    edits[ctx] = mine
+    st.session_state.pop(key, None)
+    state.bump("sb_ver")
+
+
+def _strategy_builder(stock: str, expiry, *, history: pd.DataFrame, market: pd.DataFrame, chains: pd.DataFrame,
+                      res: pd.DataFrame, prob: float, ivp: float, decay: float, stop: float, index: bool, today) -> None:
+    """One stock: its support / resistance and usual monthly range, a strategy to pick, and a row per leg with
+    editable strike and premium — what the strategy can make and lose at expiry."""
+    from core import builder as _b
+    from core import dma as _dma
+    from core import expiry as _exp
+    from core import levels as _lv
+    from core.chain_reader import CHAIN_COLUMNS
+
+    st.markdown(f"##### 🧮 {stock} — support, resistance and a strategy for {expiry:%b-%Y} (expires {expiry:%d-%b})")
+    closes = _dma.closes_for(history, stock)
+    ohlc = _lv.ohlc_for(history, stock)
+    if closes.empty or len(closes) < 70:
+        st.info("Not enough price history for this stock yet — press **Fetch now**.")
+        return
+    ch = chains[(chains["stock"] == stock) & (chains["expiry"] == expiry)] if chains is not None else pd.DataFrame()
+    ctab = ch[CHAIN_COLUMNS] if not ch.empty else None
+    spot = float(closes.iloc[-1])
+    if ctab is not None and ch["spot"].notna().any():
+        spot = float(ch["spot"].dropna().iloc[0])
+    mrow = market.set_index("stock").loc[stock] if stock in set(market["stock"]) else None
+    dma200 = pd.to_numeric(mrow["dma200"], errors="coerce") if mrow is not None else float("nan")
+    sessions = max(3, _exp.sessions_until(today, expiry))
+    tau = sessions / 252.0
+    sr = _lv.support_resistance(ohlc, spot)
+    mon = _lv.monthly_moves(ohlc)
+    usual = _lv.horizon_moves(ohlc, sessions)
+    lot = float("nan")
+    if ctab is not None and "lot" in ch.columns and pd.to_numeric(ch["lot"], errors="coerce").notna().any():
+        lot = float(pd.to_numeric(ch["lot"], errors="coerce").dropna().iloc[0])
+
+    # levels
+    c = st.columns(6)
+    sup, res_ = sr.get("support", float("nan")), sr.get("resistance", float("nan"))
+    mr, mf = mon.get("avg_rise", float("nan")), mon.get("avg_fall", float("nan"))
+
+    def card(col, label, value, note, help_=None):
+        col.metric(label, value, note, delta_color="off", delta_arrow="off", help=help_)
+
+    card(c[0], "Spot", f"₹{spot:,.2f}", None)
+    card(c[1], "200 DMA", f"₹{dma200:,.2f}" if pd.notna(dma200) else "—",
+         (f"price {(spot / dma200 - 1) * 100:+.1f}% vs it" if pd.notna(dma200) and dma200 else None))
+    card(c[2], "Support", f"₹{sup:,.0f}" if sup == sup else "—",
+         f"{sr.get('support_touches', 0)} swing(s) · {(sup / spot - 1) * 100:+.1f}%" if sup == sup else None,
+         "Nearest level below the price where it turned up before (swing lows/highs of the last year within 1.5% "
+         "of each other). More swings = stronger.")
+    card(c[3], "Resistance", f"₹{res_:,.0f}" if res_ == res_ else "—",
+         f"{sr.get('resistance_touches', 0)} swing(s) · {(res_ / spot - 1) * 100:+.1f}%" if res_ == res_ else None,
+         "Nearest level above the price where it turned down before.")
+    card(c[4], "Usual monthly high", f"₹{spot * (1 + mr):,.0f}" if mr == mr else "—",
+         f"+{mr * 100:.1f}% monthly max rise" if mr == mr else None,
+         f"On average over {mon.get('n', 0)} complete months, the highest the stock went above the previous "
+         "month's close — from today's price.")
+    card(c[5], "Usual monthly low", f"₹{spot * (1 - mf):,.0f}" if mf == mf else "—",
+         f"−{mf * 100:.1f}% monthly max fall" if mf == mf else None,
+         f"On average over {mon.get('n', 0)} complete months, the lowest the stock went below the previous "
+         "month's close — from today's price.")
+    more = []
+    if sr.get("supports"):
+        more.append("supports " + ", ".join(f"₹{g['level']:,.0f} ({g['touches']}×)" for g in sr["supports"][:4]))
+    if sr.get("resistances"):
+        more.append("resistances " + ", ".join(f"₹{g['level']:,.0f} ({g['touches']}×)" for g in sr["resistances"][:4]))
+    ur, uf = usual.get("avg_rise", float("nan")), usual.get("avg_fall", float("nan"))
+    st.caption((f"Usual range by {expiry:%d-%b} ({sessions} sessions): ₹{spot * (1 - uf):,.0f} – ₹{spot * (1 + ur):,.0f}"
+                if ur == ur and uf == uf else "") + (" · Levels: " + "; ".join(more) if more else ""))
+
+    # strategy
+    scan_row = res[(res["stock"] == stock) & (res["strategy"] != "Skip")] if "strategy" in res.columns else pd.DataFrame()
+    sugg = _b.suggested(scan_row.iloc[0]["strategy"] if not scan_row.empty else None, spot, dma200)
+    skey = f"sb_strategy_{stock}"
+    if st.session_state.get(skey) not in _b.STRATEGIES:
+        st.session_state[skey] = sugg
+    strat = st.selectbox("Strategy", _b.STRATEGIES, key=skey,
+                         format_func=lambda x: x + ("  ·  suggested by the scan" if x == sugg and not scan_row.empty
+                                                    else "  ·  suits the trend" if x == sugg else ""))
+    st.caption(_b.MEANING[strat])
+
+    _apply_builder_edits()
+    legs = _b.default_legs(strat, closes=closes, spot=spot, tau=tau, prob=prob, ivp=ivp, index=index, sr=sr,
+                           usual=usual, chain=ctab)
+    hv = next((lg for lg in legs if lg["src"] == "model"), None)
+    sig_model = None
+    if hv is not None:
+        from core.option_scan import implied_vol as _iv
+        sig_model = _iv(spot, hv["strike"], tau, hv["premium"], hv["kind"])
+    ctx = f"{stock}|{expiry.isoformat()}|{strat}"
+    typed = st.session_state.get("sb_edits", {}).get(ctx, {})
+    for i, lg in enumerate(legs):
+        e = typed.get(i) or typed.get(str(i))
+        if not e or lg["kind"] == "stock":
+            continue
+        if "strike" in e:
+            lg["strike"] = float(e["strike"])
+            p_, src = _b.leg_premium(lg["kind"], lg["strike"], chain=ctab, spot=spot, tau=tau,
+                                     sigma=sig_model if sig_model and sig_model == sig_model else float("nan"))
+            if p_ != p_:
+                from core.option_scan import current_setup as _cs
+                s_ = _cs(closes, lg["kind"], prob, sessions, index, ivp)
+                sg = s_["hv"] / 100.0 * (1 + ivp) if s_ else float("nan")
+                p_, src = _b.leg_premium(lg["kind"], lg["strike"], chain=None, spot=spot, tau=tau, sigma=sg)
+            lg["premium"], lg["src"] = p_, src
+            lg["src"] = ("your strike · " + src) if src else "your strike"
+        if "premium" in e:
+            lg["premium"], lg["src"] = float(e["premium"]), "you"
+    ev = _b.evaluate(legs, spot=spot, tau=tau, decay=decay, stop=stop)
+
+    def money(v):
+        if v == float("inf"):
+            return "No cap"
+        if not (v == v):
+            return ""
+        return f"₹{v * lot:,.0f} / lot" if lot == lot else f"₹{v:,.2f} / share"
+
+    credit = ev["credit"]
+    covered = strat == "Covered call"
+    what = "the call" if covered else "the position"
+    metrics = {
+        "Profit": (f"{money(ev['profit_target'])} — " + (f"buy back {what} at ₹{ev['exit_profit_at']:,.2f}" if credit
+                                                          else f"sell at ₹{ev['exit_profit_at']:,.2f}"))
+        if ev["profit_target"] == ev["profit_target"] else "",
+        "Stop Loss": (f"{money(ev['stop_loss'])} — " + (f"buy back {what} at ₹{ev['exit_stop_at']:,.2f} ({stop:g}× premium)"
+                                                        if credit else f"sell if it falls to ₹{ev['exit_stop_at']:,.2f}"))
+        if ev["stop_loss"] == ev["stop_loss"] else "",
+        "Breakeven": " / ".join(f"₹{b_:,.2f}" for b_ in ev["breakevens"]),
+        "Max Profit": money(ev["max_profit"]),
+        "Max Loss": money(ev["max_loss"]),
+        "Probability of Profit": (f"{ev['pop']:.1f}%" + (f" ⚠️ below your {MIN_POP:.0f}% rule" if ev["pop"] < MIN_POP else ""))
+        if ev["pop"] == ev["pop"] else "",
+    }
+    rows, meta_rows = [], []
+    for i, lg in enumerate(legs):
+        base = {"Stock": stock, "Spot": round(spot, 2), "200 DMA Price": round(float(dma200), 2) if pd.notna(dma200) else None}
+        if lg["kind"] == "stock":
+            rows.append({**base, "Leg": "Own shares", "Strike": float("nan"), "Premium": float("nan"),
+                         **{k: "" for k in metrics}, "Price from": f"bought at ₹{lg['entry']:,.2f} (today's price)"})
+            meta_rows.append(None)
+            continue
+        rows.append({**base, "Leg": f"{lg['action']} {'PE' if lg['kind'] == 'put' else 'CE'}",
+                     "Strike": lg["strike"], "Premium": lg["premium"],
+                     **{k: "" for k in metrics}, "Price from": lg["src"] or "—"})
+        meta_rows.append(i)
+    if len(rows) == 1:
+        rows[0].update(metrics)
+    else:
+        net = ev["net"]
+        rows.append({"Stock": stock, "Spot": round(spot, 2),
+                     "200 DMA Price": round(float(dma200), 2) if pd.notna(dma200) else None,
+                     "Leg": "Net (strategy)" + (" — credit" if credit else " — debit"), "Strike": float("nan"),
+                     "Premium": abs(net) if net == net else float("nan"), **metrics,
+                     "Price from": ("you receive" if credit else "you pay") + " the net premium"})
+        meta_rows.append(None)
+    view = pd.DataFrame(rows, columns=SB_COLUMNS)
+    for c_ in ("Spot", "200 DMA Price", "Strike", "Premium"):
+        view[c_] = pd.to_numeric(view[c_], errors="coerce").astype(float)
+    st.session_state["sb_meta"] = {"ctx": ctx, "rows": meta_rows}
+    cfg = {
+        "Spot": st.column_config.NumberColumn(format="localized"),
+        "200 DMA Price": st.column_config.NumberColumn(format="localized"),
+        "Leg": st.column_config.TextColumn(help="Sell / Buy, CE = call, PE = put. The Net row is the whole strategy."),
+        "Strike": st.column_config.NumberColumn("Strike ✏️", format="localized", min_value=0.0,
+                                                help="Type a strike to try another one; its premium follows (NSE "
+                                                     "price when loaded, else the model). Clear it to go back."),
+        "Premium": st.column_config.NumberColumn("Premium ✏️", format="localized", min_value=0.0,
+                                                 help="Per share. Type the price your broker shows. On the Net row: "
+                                                      "the net premium received (credit) or paid (debit)."),
+        "Profit": st.column_config.TextColumn(
+            width=300, help=f"Profit target: close at {int(decay * 100)}% of the premium kept (credit trades) or of the "
+                            "max profit (debit trades) — the Book profit setting above."),
+        "Stop Loss": st.column_config.TextColumn(
+            width=340, help="Credit trades: buy back when the position costs Stop × the net premium. Debit trades: "
+                            "sell after losing half of what you paid. A gap can cost more."),
+        "Breakeven": st.column_config.TextColumn(help="Price(s) at expiry where the trade neither makes nor loses."),
+        "Max Profit": st.column_config.TextColumn(help="Most it can make at expiry (per lot when the lot size is "
+                                                       "known from the sync, else per share)."),
+        "Max Loss": st.column_config.TextColumn(help="Most it can lose at expiry. No cap = naked option."),
+        "Probability of Profit": st.column_config.TextColumn(
+            help="Chance the trade is in profit at expiry, from the volatility its own premiums imply."),
+        "Price from": st.column_config.TextColumn(help="NSE prices (synced or uploaded), model estimate, or what you "
+                                                       "typed."),
+    }
+    col_editor("strategy_builder", view, hide_index=True, width="stretch", key=f"sb_legs_{state.version('sb_ver')}",
+               column_config=cfg, disabled=[c_ for c_ in view.columns if c_ not in ("Strike", "Premium")])
+    b1, b2 = st.columns([1, 3])
+    if typed and b1.button("Reset strikes", key="sb_reset", help="Forget the strikes and premiums typed here."):
+        st.session_state.get("sb_edits", {}).pop(ctx, None)
+        state.bump("sb_ver")
+        st.rerun()
+    rr = (f" · Reward : risk 1 : {ev['max_loss'] / ev['max_profit']:,.1f}"
+          if ev["max_profit"] == ev["max_profit"] and ev["max_loss"] == ev["max_loss"] and 0 < ev["max_profit"] < float("inf")
+          and ev["max_loss"] < float("inf") else "")
+    b2.caption((f"Lot {lot:,.0f} (from the synced NSE prices)." if lot == lot else
+                "Per share — the lot size comes with the Kotak Neo / Upstox sync.")
+               + rr + " Strikes follow the scan's rules: sold puts below support, sold calls above resistance, beyond "
+               "the usual move by expiry. Not advice.")
+
+
 def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
     """Probability-based option-selling scan, backtested on each F&O stock's own history. Strike and
     premium are editable; chance OTM, probability of profit and the stops follow the numbers typed."""
@@ -517,18 +760,19 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                              "the loss when it fails. A fairly priced 90% trade risks about ₹9 to make ₹1; 80% about "
                              "₹4; 75% about ₹3. Trades with a probability of profit below "
                              f"{MIN_POP:.0f}% are never suggested.")
-    picked = c2.multiselect("Expiry months", [e.isoformat() for e in exps],
-                            default=[e.isoformat() for e in _default_months(today)], key="os_expiries",
-                            format_func=lambda v: _exp.label(_dt.date.fromisoformat(v), today),
-                            help="NSE monthly options expire on the last Tuesday (the trading day before, if that "
-                                 "is a holiday). Next month and the month after are shown by default — the later "
-                                 "month pays more premium for the same distance.")
-    months = sorted(_dt.date.fromisoformat(v) for v in picked)
-    st.session_state["scan_months"] = [m.isoformat() for m in months]
-    if not months:
-        st.info("Pick at least one expiry month.")
-        return
-    expiry = months[0]
+    opts_m = [e.isoformat() for e in exps]
+    dflt = _default_months(today)[0].isoformat()
+    if st.session_state.get("scan_month") not in opts_m:
+        st.session_state["scan_month"] = dflt if dflt in opts_m else opts_m[0]
+    picked = c2.selectbox("Month to deploy", opts_m, key="scan_month",
+                          format_func=lambda v: _exp.label(_dt.date.fromisoformat(v), today),
+                          help="The expiry month to sell in — every scan and strike on this page follows it. NSE "
+                               "monthly options expire on the last Tuesday (the trading day before, if that is a "
+                               "holiday). Next month is the default; a later month pays more premium for the same "
+                               "distance.")
+    expiry = _dt.date.fromisoformat(picked)
+    months = [expiry]
+    st.session_state["scan_months"] = [expiry.isoformat()]
     decay = c3.number_input("Book profit at (% decay)", 30, 90, int(meta.get("tb_target_decay", 50)), 5,
                             key="os_decay") / 100.0
     stop = c4.number_input("Stop at (× premium)", 1.5, 4.0, float(meta.get("tb_stop_multiple", 2.0)), 0.5,
@@ -607,13 +851,46 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
         v = pd.to_numeric(v, errors="coerce")
         return f"{v:.{d}f}%" if pd.notna(v) else ""
 
-    _price_sync_section(sorted(set(names)), months, stock_list)
+    _price_sync_section(sorted(set(names)), sorted(set(_default_months(today)) | {expiry}), stock_list)
     _chain_section(sorted(set(names)), sorted(set(exps) | set(months)), expiry, today, stock_list,
                    _dma.normalise_market(market))
     chains_all = _load_chains()
     chains_all = chains_all[chains_all["expiry"].isin(months)]
     _apply_quote_edits(today)
     quotes = _load_quotes()
+
+    # pick a stock: type part of its name (optional) and / or choose it from the list
+    s1, s2 = st.columns([1, 2])
+    qn = s1.text_input("Search stock (optional)", key="scan_search", placeholder="e.g. REL",
+                       help="Type part of a name to narrow the list and the table.").strip().upper()
+    matches = [n for n in names if qn in n] if qn else list(names)
+    stock_opts = ["All stocks"] + matches
+    if qn and len(matches) == 1:
+        st.session_state["scan_stock"] = matches[0]
+    elif st.session_state.get("scan_stock") not in stock_opts:
+        st.session_state["scan_stock"] = "All stocks"
+    pick = s2.selectbox("Stock", stock_opts, key="scan_stock",
+                        help="Choose a stock to see its support and resistance, its usual monthly range and a "
+                             "strategy builder. All stocks = the scan table for every F&O stock.")
+    if qn and not matches:
+        st.warning(f"No F&O stock matches “{qn}”.")
+    if pick != "All stocks":
+        _strategy_builder(pick, expiry, history=history, market=_dma.normalise_market(market), chains=chains_all,
+                          res=res, prob=float(prob), ivp=float(ivp), decay=float(decay), stop=float(stop),
+                          index=pick in indices, today=today)
+
+    def _only(f: pd.DataFrame) -> pd.DataFrame:
+        if f is None or f.empty or "stock" not in f.columns:
+            return f
+        if pick != "All stocks":
+            return f[f["stock"] == pick]
+        if qn:
+            return f[f["stock"].astype(str).str.contains(qn, regex=False)]
+        return f
+
+    res = _only(res)
+    if pick != "All stocks":
+        st.markdown(f"##### Scan result for {pick}")
     trade = res[~res["strategy"].isin(["Skip"])].copy() if "strategy" in res.columns else pd.DataFrame()
     if not trade.empty:
         trade["_wait"] = trade["wait"].fillna(False).astype(bool) if "wait" in trade.columns else False
@@ -635,7 +912,6 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
         for _i, r in trade.iterrows():
             side = r["side"]
             expiry = r["expiry"]
-            month_txt = f"{expiry:%b-%Y} ({expiry:%d-%b})"
             chains = chains_all[chains_all["expiry"] == expiry]
             hit = quotes[(quotes["stock"] == r["stock"]) & (quotes["side"] == side) & (quotes["expiry"] == expiry)]
             q = hit.iloc[-1] if not hit.empty else None
@@ -768,7 +1044,7 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
             else:
                 risk_txt = "Naked — one bad move can cost many wins; keep to the stop"
             rows.append({          # default order (the ⚙ Columns button can change it per login)
-                "Month": month_txt, "Stock": r["stock"], "Spot": _m(spot), "Strategy": r["strategy"],
+                "Stock": r["stock"], "Spot": _m(spot), "Strategy": r["strategy"],
                 "Strikes": strikes_txt, "Strike": strike, "Premium": prem, "Bid / Ask": ba_txt,
                 "Probability of profit": _p(mx["pop"]), "Chance OTM": _p(mx["chance_otm"]),
                 "Max loss / share": maxloss,
@@ -815,7 +1091,6 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                 help="With NSE prices loaded: the listed strike nearest the price whose own premium gives at least "
                      "the chosen chance of expiring worthless. Without: the model's strike, rounded to a typical NSE "
                      "strike gap. Type a strike to override."),
-            "Month": st.column_config.TextColumn("Month", help="Contract month and its expiry day."),
             "Strikes": st.column_config.TextColumn(
                 "Strikes", width=420,
                 help="Every leg of the strategy with its strike and premium: what to sell and, for a spread, what to "
@@ -919,7 +1194,7 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                   "**Expected P&L** is the average result held to expiry with the stock's own volatility.")
         with st.expander(f"Past results and exit rules for each trade ({len(view)})"):
             det = pd.DataFrame({
-                "Month": view["Month"].values, "Stock": trade["stock"].values, "Sell": view["Sell"].values,
+                "Stock": trade["stock"].values, "Sell": view["Sell"].values,
                 "Past trades": trade["bt_trades"].map(lambda v: f"{int(v)}").values,
                 "Won with the stop": trade["bt_win_rate"].map(lambda v: _p(v, 0)).values,
                 "Won if held to expiry": trade["bt_expiry_win_rate"].map(lambda v: _p(v, 0)).values,
@@ -941,15 +1216,16 @@ def _option_scan_section(market: pd.DataFrame, stock_list, fno: set) -> None:
                        "**Avg result / trade** = what the rule made on average per trade after losses — the number "
                        "that has to be positive. **% of premium kept** = that average as a share of the premium. "
                        "Also exit if a new strike is listed beyond yours.")
+    elif pick != "All stocks" or qn:
+        st.info("The scan suggests no trade here for this month (see *Skipped* below) — you can still build one above."
+                if pick != "All stocks" else f"No scan result matches “{qn}”.")
     else:
         st.info("No F&O stock passes right now — every candidate either lacks a clear trend, sits near its lifetime "
                 "high or lost money on its own history with these settings. That is the scan doing its job.")
     skipped = res[res["strategy"] == "Skip"] if "strategy" in res.columns else res
     if not skipped.empty:
-        with st.expander(f"Skipped F&O stocks ({skipped['stock'].nunique()}) and why"):
-            exp_col = skipped["expiry"] if "expiry" in skipped.columns else pd.Series([pd.NaT] * len(skipped))
-            sv = pd.DataFrame({"Month": [f"{e:%b-%Y}" if pd.notna(e) else "All" for e in exp_col],
-                               "Stock": skipped["stock"].values, "Trend": skipped["state"].fillna("").values,
+        with st.expander(f"Skipped F&O stocks ({skipped['stock'].nunique()}) and why", expanded=pick != "All stocks"):
+            sv = pd.DataFrame({"Stock": skipped["stock"].values, "Trend": skipped["state"].fillna("").values,
                                "Why": skipped["why"].values, "Edge": skipped["edge"].fillna("").values})
             plain_table(sv, key="tbl_option_scan_skipped", full_height=len(sv) <= 25)
 
@@ -1087,7 +1363,7 @@ def _valuation_section(market: pd.DataFrame, stock_list, held: pd.DataFrame, fno
             "Strategy": f["strategy"].values,
         })
         for mth in months:
-            out[f"Strikes · {mth:%b-%y}"] = [strikes.get((x, mth), "") for x in f["stock"]]
+            out["Strikes"] = [strikes.get((x, mth), "") for x in f["stock"]]
         out["Why"] = f["why"].values
         out["Held"] = f["held"].map(lambda v: "Yes" if v else "").values
         return out
@@ -1322,7 +1598,7 @@ def _dma_section() -> None:
         pos = list(view.columns).index("Put-ready") + 1
         view.insert(pos, "Strategy", [strat_map.get(x, "") for x in f["stock"]])
         for i, mth in enumerate(months):
-            view.insert(pos + 1 + i, f"Strikes · {mth:%b-%y}", [put_strikes.get((x, mth), "") for x in f["stock"]])
+            view.insert(pos + 1 + i, "Strikes", [put_strikes.get((x, mth), "") for x in f["stock"]])
         return view
 
     best = above[above["state"] == _dma.STATE_BEST].sort_values("pct_below_high", ascending=False)
