@@ -2901,3 +2901,138 @@ def test_v336_backup_command_line_check_is_a_dry_run(tmp_path, monkeypatch, caps
     assert store.load_frame("mitul", "trades")["stock"].tolist() == ["RELIANCE"]
     monkeypatch.setattr(getpass, "getpass", lambda prompt="": "wrong passphrase")
     assert backup.main(["check", str(out)]) == 2 and "Wrong passphrase" in capsys.readouterr().err
+
+
+def _v336_live_reply(spot="4599.00"):
+    """Kotak Neo's real option-chain reply shape, as shown by Check one stock on 01-Jan-2027 (BRITANNIA
+    25-Jan-2027): chain at the top level, short field names, all values as text, a spot block. Prices near the
+    money are from the person's Kotak Neo screen; far strikes untraded (all "0"), like the real first strike."""
+    seen = {4250: ("0", "12.95", "0", "150"), 4300: ("0", "17.50", "0", "300"), 4500: ("179.55", "54.00", "50", "1500"),
+            4550: ("143.25", "71.00", "60", "700"), 4600: ("113.60", "93.95", "900", "900"),
+            4650: ("88.00", "118.05", "300", "100"), 4700: ("69.40", "146.55", "1200", "300"),
+            4800: ("40.20", "227.45", "800", "0"), 4900: ("24.00", "296.85", "500", "0")}
+
+    def leg(k, opt):
+        c, p, cv, pv = seen.get(k, ("0", "0", "0", "0"))
+        ltp, vol = (c, cv) if opt == "CE" else (p, pv)
+        return {"inst": {"neoSymbol": "nse_fo|35740", "symbol": f"BRITANNIA27JAN{k}{opt}", "optType": opt,
+                         "strkPrc": str(k), "exp": "2027-01-25", "moneyness": "itm"},
+                "quote": {"ltp": ltp, "o": "0", "h": "0", "l": "0", "c": "0", "pc": "0", "vol": vol},
+                "oi": {"cur": "0", "prev": "0", "chg": "0", "chgPct": "0"}}
+
+    strikes = [2400 + 50 * i for i in range(75)]
+    return {"common_data": {"mktLot": "125", "multiplier": "1", "expiryDt": "2027-01-25", "unlSymbol": "BRITANNIA",
+                            "exSeg": "nse_fo"},
+            "call": [leg(k, "CE") for k in strikes], "put": [leg(k, "PE") for k in strikes],
+            "future_contracts": [],
+            "spot": {"exchId": "547", "exSeg": "nse_cm", "symbol": "BRITANNIA", "ltp": spot, "prevClose": "4594.40"},
+            "future": {"exchId": "1", "symbol": "BRITANNIA27JANFUT", "ltp": "4621.00", "prevClose": "4615.00",
+                       "expiry": "2027-01-25"}}
+
+
+def test_v336_kotak_reads_the_live_reply_with_short_field_names():
+    import math
+
+    from core import kotak
+
+    t, info = kotak.parse_chain(_v336_live_reply())
+    assert len(t) == 75 and t["strike"].min() == 2400 and t["strike"].max() == 6100
+    row = t.set_index("strike")
+    assert row.at[4600.0, "c_ltp"] == 113.60 and row.at[4600.0, "p_ltp"] == 93.95
+    assert math.isnan(row.at[4250.0, "c_ltp"]) and row.at[4250.0, "p_ltp"] == 12.95   # untraded side stays blank
+    assert math.isnan(row.at[4800.0, "p_ltp"])                  # "227.45" but volume 0: not today's price
+    assert math.isnan(row.at[2400.0, "c_ltp"]) and math.isnan(row.at[2400.0, "p_ltp"])  # all "0"
+    assert info["traded"] == 9 and info["lot"] == 125 and info["spot"] == 4599.0 and info["spot_prev"] == 4594.4
+    assert str(info["expiry"]) == "2027-01-25"
+    # a strike of another expiry mixed in is ignored
+    other = _v336_live_reply()
+    other["call"][0]["inst"]["exp"] = "2027-02-23"
+    other["call"][0]["quote"].update(ltp="9999", vol="5")
+    t2, _ = kotak.parse_chain(other)
+    assert t2.set_index("strike")["c_ltp"].max() < 9999
+    # the share price: Kotak's spot when believable, else its previous close, else put-call parity
+    assert kotak.chain_spot(t, info, 0.07, ref=4598.1) == 4599.0
+    assert kotak.chain_spot(t, {**info, "spot": float("nan")}, 0.07, ref=4598.1) == 4594.4
+    bad = {**info, "spot": 459900.0, "spot_prev": float("nan")}                           # paise: not believed
+    assert 4500 < kotak.chain_spot(t, bad, 0.07, ref=4598.1) < 4700
+
+
+def test_v336_kotak_sync_saves_the_live_reply_with_kotaks_spot(tmp_path, monkeypatch):
+    import datetime as dt
+
+    import pandas as pd
+
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core import kotak, lots, store
+
+    monkeypatch.setattr(kotak.time, "sleep", lambda s: None)
+    kotak.save_token("k" * 36)
+
+    class R:
+        status_code, headers = 200, {}
+
+        def __init__(self, body):
+            self._b = body
+
+        def json(self):
+            return self._b
+
+    class Http:
+        def get(self, url, params=None, headers=None, timeout=None):
+            if url.endswith("/expiries"):
+                return R({"exchange": "nse_fo", "underlying": "BRITANNIA", "instrumentType": "option",
+                          "expiries": ["2027-01-25", "2027-02-23", "2027-03-30"]})
+            return R(_v336_live_reply())
+
+    res = kotak.sync(["BRITANNIA"], [dt.date(2027, 1, 25)], http=Http(), today=dt.date(2027, 1, 1))
+    assert res["ok"] == ["BRITANNIA Jan"] and res["rows"] == 75 and not res["failed"]
+    ch = store.load_frame("_shared", "option_chain")
+    assert set(ch["spot"]) == {4599.0} and set(ch["source"]) == {"Kotak Neo"} and set(ch["lot"]) == {125.0}
+    assert pd.Timestamp(ch["listed_expiry"].iloc[0]).date() == dt.date(2027, 1, 25)
+    assert kotak.settings().get("count", 60) == 60              # the wide chain worked first time: kept
+    assert lots.get("BRITANNIA") == (125.0, "Kotak Neo")                 # lot size remembered from the chain
+
+
+def test_v336_check_one_stock_only_ticks_a_chain_it_could_read(tmp_path, monkeypatch):
+    import datetime as dt
+
+    monkeypatch.setenv("LAKSHYA_DATA_DIR", str(tmp_path))
+    from core import kotak
+
+    kotak.save_token("k" * 36)
+
+    class R:
+        status_code, headers, text = 200, {}, ""
+
+        def __init__(self, body):
+            self._b = body
+
+        def json(self):
+            return self._b
+
+    def http_for(reply):
+        class Http:
+            def get(self, url, params=None, headers=None, timeout=None):
+                if url.endswith("/expiries"):
+                    return R({"expiries": ["2027-01-25"]})
+                return R(reply)
+        return Http()
+
+    steps = kotak.diagnose("BRITANNIA", dt.date(2027, 1, 25), http=http_for(_v336_live_reply()))
+    assert len(steps) == 2                                      # the first chain call worked: no fallbacks tried
+    r = steps[1]["result"]
+    assert r.startswith("✅ 75 strikes (2,400–6,100), 9 with a price today, lot 125, share price ₹4,599.00")
+    assert "near the money: " in steps[1]["excerpt"] and "BRITANNIA27JAN4600" in steps[1]["excerpt"]
+    unreadable = _v336_live_reply()
+    for side in ("call", "put"):
+        for leg in unreadable[side]:
+            leg["instrument2"] = leg.pop("inst")                # fields Lakshya doesn't know
+    steps = kotak.diagnose("BRITANNIA", dt.date(2027, 1, 25), http=http_for(unreadable))
+    assert steps[1]["result"].startswith("⚠️ a chain came back (150 strikes) but none could be read — the first "
+                                         "strike's fields are: quote, oi, instrument2")
+    dead = _v336_live_reply()
+    for side in ("call", "put"):
+        for leg in dead[side]:
+            leg["quote"]["vol"] = "0"
+    steps = kotak.diagnose("BRITANNIA", dt.date(2027, 1, 25), http=http_for(dead))
+    assert steps[1]["result"].startswith("⚠️ 75 strikes (2,400–6,100), but none traded today")

@@ -387,12 +387,12 @@ def _diagnose_panel(mod, key: str, name: str, err, names: list, months: list, st
             return
         for i, stp in enumerate(got["steps"], 1):
             status = stp.get("status")
-            ok = str(stp.get("result", "")).startswith("✅") or (i == 1 and status == 200 and "listed:" in
-                                                                  str(stp.get("result", "")))
+            res_txt = str(stp.get("result", ""))
+            ok = res_txt.startswith("✅") or (i == 1 and status == 200 and "listed:" in res_txt)
             icon = "✅" if ok else ("⚠️" if status == 200 else "❌")
             st.markdown(f"{icon} **{i}. {stp['call']}** — HTTP {status if status is not None else '—'}")
             st.caption(f"Sent: `{_json.dumps(stp.get('sent') or {}, ensure_ascii=False)}`  \n"
-                       f"Reply held: `{stp.get('reply') or '—'}`  \nResult: {str(stp.get('result', '')).lstrip('✅ ')}")
+                       f"Reply held: `{stp.get('reply') or '—'}`  \nResult: {res_txt.lstrip('✅⚠️ ')}")
             if stp.get("excerpt"):
                 st.code(stp["excerpt"], language="json", wrap_lines=True)
 

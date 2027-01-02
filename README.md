@@ -178,6 +178,21 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## What's new in v3.37
+
+- **Kotak Neo option prices are now read correctly.** Kotak's real option-chain reply (seen with Check one
+  stock) uses short field names — `inst` {optType, strkPrc, exp}, `quote` {ltp, c, pc, vol}, `oi` — where its
+  documentation uses long ones, so v3.36 found all 75 strikes but read none ("0 strikes"). Both sets of names
+  are read now.
+- **The share price saved with a chain is Kotak's own** (`spot.ltp` in the same reply), instead of the one
+  implied by option prices. Strikes of another expiry in a reply are ignored.
+- **Check one stock only shows ✅ when it read strikes with today's prices**; otherwise ⚠️ with the reason
+  ("none could be read — fields are …", or "none traded today"). It also shows the share price and the call
+  and put nearest the money.
+- Note: on weekends and holidays no strike trades, so a check then says "none traded today" — Lakshya never
+  uses an old price as today's. The weekday 4:45 pm sync saves the day's prices, and those stay in use
+  until the next sync.
+
 ## What's new in v3.36
 
 - **Month to deploy defaults to the current month** (the nearest monthly expiry still live — after its

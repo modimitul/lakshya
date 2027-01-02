@@ -12,8 +12,13 @@ How it works
   returns calls and puts per strike with last traded price, volume and open interest (no bid/ask).
 - A strike with **no trade today** (volume 0) is left blank unless Kotak has published its settlement
   close, so a days-old last price never passes for today's premium.
-- The chain carries no underlying price, so the spot saved with it is the one implied by its own call and
-  put prices near the money (put-call parity) — strikes, premiums and spot then always agree.
+- The spot saved with a chain is Kotak's own ``spot.ltp``; when a reply has none, the one implied by the
+  chain's call and put prices near the money (put-call parity).
+
+Kotak's live reply (seen 01-Jan-2027 with Check one stock) differs from its docs: the chain sits at the top
+level (no ``data``), each strike uses short names — ``inst`` {optType, strkPrc, exp}, ``quote`` {ltp, o, h, l,
+c, pc, vol}, ``oi`` — and a ``spot`` block gives the share price (``spot.ltp``), used as the chain's spot.
+Both the live and the documented names are read.
 
 Live replies can differ from the documented shape (v3.36: servers answered without a chain in ``data``), so
 the chain is looked for under ``data``, inside a one-item ``data`` list, or at the top level; the expiry is sent
@@ -266,13 +271,25 @@ def _num(v) -> float:
     return f if f > 0 else float("nan")
 
 
+def _pick(d, *keys):
+    """The first of keys present (not None) in d — Kotak's live replies use short names (inst, optType,
+    strkPrc, vol, c, oi) where its docs use long ones (instrument, optionType, strikePrice, volume, close,
+    openInterest); both are read."""
+    if not isinstance(d, dict):
+        return None
+    for k in keys:
+        if d.get(k) is not None:
+            return d[k]
+    return None
+
+
 def _price(quote: dict) -> float:
     """Today's premium: the last traded price if it traded today, else the settlement close if Kotak has
     published it, else blank (an old last price is not today's market)."""
-    ltp = _num(quote.get("ltp"))
-    close = _num(quote.get("close"))
+    ltp = _num(_pick(quote, "ltp"))
+    close = _num(_pick(quote, "close", "c"))
     try:
-        vol = float(quote.get("volume"))
+        vol = float(_pick(quote, "volume", "vol"))
     except (TypeError, ValueError):
         vol = float("nan")
     if vol != vol:              # no volume reported: trust the last price
@@ -314,25 +331,43 @@ def parse_chain(payload: dict) -> tuple[pd.DataFrame, dict]:
     if data is None:
         raise KotakNoChain(no_chain_reason(payload))
     common = data.get("common_data") or {}
+    exp = pd.to_datetime(_pick(common, "expiryDt", "expiry", "exp"), errors="coerce")
     rows: dict[float, dict] = {}
     for side_key, pre, opt in (("call", "c", "CE"), ("put", "p", "PE")):
         for item in data.get(side_key) or []:
-            inst = item.get("instrument") or {}
-            if inst.get("optionType") and str(inst["optionType"]).upper() != opt:
+            if not isinstance(item, dict):
                 continue
-            k = _num(inst.get("strikePrice"))
+            inst = _pick(item, "instrument", "inst") or {}
+            otype = _pick(inst, "optionType", "optType")
+            if otype and str(otype).upper() != opt:
+                continue
+            leg_exp = pd.to_datetime(_pick(inst, "exp", "expiryDt"), errors="coerce")
+            if pd.notna(exp) and pd.notna(leg_exp) and leg_exp.date() != exp.date():
+                continue                                  # another expiry's strike: not this chain
+            k = _num(_pick(inst, "strikePrice", "strkPrc"))
             if k != k:
                 continue
             rec = rows.setdefault(k, {"strike": k})
-            rec[f"{pre}_ltp"] = _price(item.get("quote") or {})
+            rec[f"{pre}_ltp"] = _price(_pick(item, "quote") or {})
     t = pd.DataFrame(list(rows.values()), columns=CHAIN_COLUMNS)
     for c in CHAIN_COLUMNS:
         t[c] = pd.to_numeric(t[c], errors="coerce")
     t = t.sort_values("strike").reset_index(drop=True)
-    exp = pd.to_datetime(common.get("expiryDt"), errors="coerce")
-    info = {"lot": _num(common.get("mktLot")), "expiry": exp.date() if pd.notna(exp) else None,
-            "strikes": len(t), "traded": int(t[["c_ltp", "p_ltp"]].notna().any(axis=1).sum()) if len(t) else 0}
+    under = data.get("spot") if isinstance(data.get("spot"), dict) else {}
+    info = {"lot": _num(_pick(common, "mktLot", "lotSize")), "expiry": exp.date() if pd.notna(exp) else None,
+            "strikes": len(t), "traded": int(t[["c_ltp", "p_ltp"]].notna().any(axis=1).sum()) if len(t) else 0,
+            # the live reply carries the share price itself (spot.ltp; docs say it has none)
+            "spot": _num(_pick(under, "ltp")), "spot_prev": _num(_pick(under, "prevClose", "pc"))}
     return t, info
+
+
+def chain_spot(table: pd.DataFrame, info: dict, tau: float, ref: float | None = None) -> float:
+    """The share price to save with a chain: Kotak's own spot.ltp (else its previous close) when it is
+    there and believable, else the price the chain's call and put prices imply (put-call parity)."""
+    for v in (info.get("spot"), info.get("spot_prev")):
+        if v == v and v and v > 0 and (not ref or ref / 1.5 <= v <= ref * 1.5):
+            return float(v)
+    return implied_spot(table, tau)
 
 
 def chain_attempts(expiry: dt.date, raw_expiry: str | None = None, nearest: bool = False,
@@ -474,9 +509,10 @@ def sync(stocks: list[str], months: list[dt.date], *, stock_list: pd.DataFrame |
                 continue
             table.insert(0, "stock", str(stock).strip().upper())
             table.insert(1, "expiry", pd.Timestamp(month))
-            # Kotak's chain has no underlying price: take the one its own call and put prices imply (put-call
-            # parity near the money), so strikes and premiums always match the price they were traded at
-            table["spot"] = implied_spot(table, max((le - today).days, 1) / 365.0)
+            # Kotak's live chain carries the share price (spot.ltp); without it, take the one the chain's own
+            # call and put prices imply (put-call parity near the money)
+            table["spot"] = chain_spot(table, info, max((le - today).days, 1) / 365.0,
+                                       refs.get(str(stock).strip().upper()))
             table["as_of"] = now
             table["source"] = SOURCE
             table["uploaded_at"] = now
@@ -526,7 +562,7 @@ def test_connection(http=None) -> str:
 
 
 # -------------------------------------------------------------- diagnosis --
-EXCERPT = 1500
+EXCERPT = 2500
 
 
 def _redact(text: str, token: str) -> str:
@@ -605,18 +641,37 @@ def diagnose(stock: str, month: dt.date, *, stock_list: pd.DataFrame | None = No
             step["result"] = str(exc)
             continue
         part = _chain_part(body) or {}
-        first = next((x for x in (part.get("call") or part.get("put") or []) if isinstance(x, dict)), None)
-        if first is not None:
-            step["excerpt"] = _redact("first strike as sent: " + json.dumps(first, default=str,
-                                                                          ensure_ascii=False), token)[:EXCERPT]
+        legs = [x for x in (part.get("call") or []) + (part.get("put") or []) if isinstance(x, dict)]
+        spot = info.get("spot") if info.get("spot") == info.get("spot") else None
+        near = []
+        if legs and (spot or len(table)):
+            mid = spot or float(table["strike"].median())
+            def _k(x):
+                v = _num(_pick(_pick(x, "instrument", "inst") or {}, "strikePrice", "strkPrc"))
+                return abs(v - mid) if v == v else float("inf")
+            near = sorted(legs, key=_k)[:2]                 # the call and put nearest the money
+        lines = []
+        if legs:
+            lines.append("first strike as sent: " + json.dumps(legs[0], default=str, ensure_ascii=False))
+        lines += ["near the money: " + json.dumps(x, default=str, ensure_ascii=False) for x in near]
+        if lines:
+            step["excerpt"] = _redact("\n".join(lines), token)[:EXCERPT]
         rng = f" ({table['strike'].min():,.0f}–{table['strike'].max():,.0f})" if len(table) else ""
-        step["result"] = (f"✅ {info['strikes']} strikes{rng}, {info['traded']} with a price today"
-                          + (f", lot {info['lot']:,.0f}" if info["lot"] == info["lot"] else "")
-                          + (f", expiry {info['expiry']:%d-%b-%Y}" if info.get("expiry") else ""))
+        tail = ((f", lot {info['lot']:,.0f}" if info["lot"] == info["lot"] else "")
+                + (f", share price ₹{spot:,.2f}" if spot else "")
+                + (f", expiry {info['expiry']:%d-%b-%Y}" if info.get("expiry") else ""))
         off = strikes_off(table, ref)
+        if not len(table):
+            keys = ", ".join(list(legs[0])[:6]) if legs else "none"
+            step["result"] = (f"⚠️ a chain came back ({len(legs)} strikes) but none could be read — the first strike's "
+                              f"fields are: {keys}{tail}")
+        elif not info["traded"]:
+            step["result"] = f"⚠️ {info['strikes']} strikes{rng}, but none traded today{tail}"
+        else:
+            step["result"] = f"✅ {info['strikes']} strikes{rng}, {info['traded']} with a price today{tail}"
         if off:
-            step["result"] += f" — but {off}"
-        if len(table) and not off:
+            step["result"] = "⚠️" + step["result"].lstrip("✅⚠️") + f" — but {off}"
+        if len(table) and info["traded"] and not off:
             break
     return steps
 
